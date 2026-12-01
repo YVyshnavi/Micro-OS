@@ -714,7 +714,7 @@ impl TerminalEngine {
         self.count += 1;
     }
 
-    pub fn execute(&mut self, state: &mut OsState) {
+    pub fn execute(&mut self, state: &mut OsState, google: &mut GoogleBrowserState) {
         if self.input_len == 0 {
             self.add_line("vysh-sh> ", 0x0034D399);
             return;
@@ -738,6 +738,7 @@ impl TerminalEngine {
         if cmd.is_empty() {
         } else if cmd == "help" {
             self.add_line("Available Commands:", 0x0038BDF8);
+            self.add_line("  google <query>        - Search web in Google Chrome browser", 0x00FACC15);
             self.add_line("  wifi scan             - Scan available Wi-Fi & Hotspots", 0x00FFFFFF);
             self.add_line("  wifi connect          - Connect to Vyshnavi iPhone Hotspot", 0x002DD4BF);
             self.add_line("  wifi status           - Show current wireless connection", 0x00FFFFFF);
@@ -748,6 +749,19 @@ impl TerminalEngine {
             self.add_line("  ls / dir              - List files on UEFI storage partition", 0x00FFFFFF);
             self.add_line("  clear                 - Clear the terminal screen", 0x0094A3B8);
             self.add_line("  exit / quit           - Close terminal and return to desktop", 0x00FCD34D);
+        } else if cmd == "google" || cmd.starts_with("google ") {
+            if cmd.len() > 7 {
+                let q = cmd[7..].trim_ascii();
+                google.set_and_search(q.as_bytes());
+                self.add_line("Launching Google Chrome & searching web...", 0x0034D399);
+            } else {
+                google.go_home();
+                self.add_line("Launching Google Chrome Home...", 0x0034D399);
+            }
+            state.active_app = '7' as u16;
+            state.start_menu_open = false;
+            self.input_len = 0;
+            return;
         } else if cmd == "exit" || cmd == "quit" || cmd == "close" {
             state.active_app = 0;
             self.input_len = 0;
@@ -883,6 +897,658 @@ impl TerminalEngine {
 }
 
 // ==========================================
+// 4B. INTERACTIVE GOOGLE CHROME & SEARCH ENGINE
+// ==========================================
+
+const GOOGLE_QUERY_MAX: usize = 52;
+const GOOGLE_HISTORY_MAX: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum GooglePage {
+    Home,
+    Results,
+    Reader(u8),
+}
+
+#[derive(Clone, Copy)]
+pub struct GoogleEntry {
+    pub url: &'static str,
+    pub title: &'static str,
+    pub snippet1: &'static str,
+    pub snippet2: &'static str,
+    pub page_lines: [&'static str; 7],
+}
+
+#[derive(Clone, Copy)]
+pub struct GoogleBrowserState {
+    pub query_buf: [u8; GOOGLE_QUERY_MAX],
+    pub query_len: usize,
+    pub active_query_buf: [u8; GOOGLE_QUERY_MAX],
+    pub active_query_len: usize,
+    pub page: GooglePage,
+    pub active_tab: u8, // 0 = All, 1 = Images, 2 = News, 3 = Academic
+    pub search_count: u32,
+    pub history: [[u8; GOOGLE_QUERY_MAX]; GOOGLE_HISTORY_MAX],
+    pub history_lens: [usize; GOOGLE_HISTORY_MAX],
+    pub history_count: usize,
+    pub history_pos: usize,
+}
+
+impl GoogleBrowserState {
+    pub fn new() -> Self {
+        Self {
+            query_buf: [b' '; GOOGLE_QUERY_MAX],
+            query_len: 0,
+            active_query_buf: [b' '; GOOGLE_QUERY_MAX],
+            active_query_len: 0,
+            page: GooglePage::Home,
+            active_tab: 0,
+            search_count: 0,
+            history: [[b' '; GOOGLE_QUERY_MAX]; GOOGLE_HISTORY_MAX],
+            history_lens: [0; GOOGLE_HISTORY_MAX],
+            history_count: 0,
+            history_pos: 0,
+        }
+    }
+
+    pub fn input_char(&mut self, ch: u8) {
+        if self.query_len < GOOGLE_QUERY_MAX && ch >= 32 && ch <= 126 {
+            self.query_buf[self.query_len] = ch;
+            self.query_len += 1;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.query_len > 0 {
+            self.query_len -= 1;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.query_len = 0;
+    }
+
+    pub fn go_home(&mut self) {
+        self.page = GooglePage::Home;
+    }
+
+    pub fn execute_search(&mut self) {
+        if self.query_len == 0 {
+            self.go_home();
+            return;
+        }
+        self.active_query_buf = self.query_buf;
+        self.active_query_len = self.query_len;
+        self.page = GooglePage::Results;
+        self.search_count = self.search_count.wrapping_add(1);
+
+        if self.history_count < GOOGLE_HISTORY_MAX {
+            self.history[self.history_count] = self.active_query_buf;
+            self.history_lens[self.history_count] = self.active_query_len;
+            self.history_pos = self.history_count;
+            self.history_count += 1;
+        } else {
+            for i in 1..GOOGLE_HISTORY_MAX {
+                self.history[i - 1] = self.history[i];
+                self.history_lens[i - 1] = self.history_lens[i];
+            }
+            self.history[GOOGLE_HISTORY_MAX - 1] = self.active_query_buf;
+            self.history_lens[GOOGLE_HISTORY_MAX - 1] = self.active_query_len;
+            self.history_pos = GOOGLE_HISTORY_MAX - 1;
+        }
+    }
+
+    pub fn set_and_search(&mut self, query: &[u8]) {
+        let len = if query.len() > GOOGLE_QUERY_MAX { GOOGLE_QUERY_MAX } else { query.len() };
+        self.query_buf = [b' '; GOOGLE_QUERY_MAX];
+        for i in 0..len {
+            self.query_buf[i] = query[i];
+        }
+        self.query_len = len;
+        self.active_tab = 0;
+        self.execute_search();
+    }
+
+    pub fn go_back(&mut self) {
+        match self.page {
+            GooglePage::Reader(_) => {
+                self.page = GooglePage::Results;
+            }
+            GooglePage::Results => {
+                if self.history_pos > 0 {
+                    self.history_pos -= 1;
+                    let len = self.history_lens[self.history_pos];
+                    self.query_buf = self.history[self.history_pos];
+                    self.query_len = len;
+                    self.active_query_buf = self.history[self.history_pos];
+                    self.active_query_len = len;
+                } else {
+                    self.page = GooglePage::Home;
+                }
+            }
+            GooglePage::Home => {}
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if self.page == GooglePage::Home && self.active_query_len > 0 {
+            self.page = GooglePage::Results;
+        } else if self.page == GooglePage::Results && self.history_pos + 1 < self.history_count {
+            self.history_pos += 1;
+            let len = self.history_lens[self.history_pos];
+            self.query_buf = self.history[self.history_pos];
+            self.query_len = len;
+            self.active_query_buf = self.history[self.history_pos];
+            self.active_query_len = len;
+        }
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        let mut matched = true;
+        for j in 0..needle.len() {
+            let mut a = haystack[i + j];
+            let mut b = needle[j];
+            if a >= b'A' && a <= b'Z' { a += 32; }
+            if b >= b'A' && b <= b'Z' { b += 32; }
+            if a != b {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn eval_google_math(q: &[u8]) -> Option<i64> {
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    let mut has_a = false;
+    let mut has_b = false;
+    let mut op: u8 = 0;
+
+    for &ch in q {
+        if ch == b' ' {
+            continue;
+        }
+        if ch >= b'0' && ch <= b'9' {
+            let d = (ch - b'0') as i64;
+            if op == 0 {
+                if a.abs() > 10_000_000 { return None; }
+                a = a * 10 + d;
+                has_a = true;
+            } else {
+                if b.abs() > 10_000_000 { return None; }
+                b = b * 10 + d;
+                has_b = true;
+            }
+        } else if (ch == b'+' || ch == b'-' || ch == b'*' || ch == b'/' || ch == b'x') && has_a && op == 0 {
+            op = if ch == b'x' { b'*' } else { ch };
+        } else {
+            return None;
+        }
+    }
+    if !has_a || !has_b || op == 0 {
+        return None;
+    }
+    match op {
+        b'+' => Some(a + b),
+        b'-' => Some(a - b),
+        b'*' => Some(a * b),
+        b'/' => if b != 0 { Some(a / b) } else { None },
+        _ => None,
+    }
+}
+
+fn classify_google_query(q: &[u8]) -> u8 {
+    if eval_google_math(q).is_some() {
+        return 7; // Math instant calculator
+    }
+    if contains_ascii_ci(q, b"weather")
+        || contains_ascii_ci(q, b"temp")
+        || contains_ascii_ci(q, b"rain")
+        || contains_ascii_ci(q, b"bangalore")
+        || contains_ascii_ci(q, b"bengaluru")
+    {
+        return 1; // Weather
+    }
+    if contains_ascii_ci(q, b"vysh")
+        || contains_ascii_ci(q, b"25btrcl294")
+        || contains_ascii_ci(q, b"yeddula")
+        || contains_ascii_ci(q, b"student")
+        || contains_ascii_ci(q, b"profile")
+        || contains_ascii_ci(q, b"usn")
+    {
+        return 2; // Student Profile
+    }
+    if contains_ascii_ci(q, b"jain")
+        || contains_ascii_ci(q, b"fet")
+        || contains_ascii_ci(q, b"university")
+        || contains_ascii_ci(q, b"campus")
+        || contains_ascii_ci(q, b"25pccs201")
+    {
+        return 3; // JAIN University
+    }
+    if contains_ascii_ci(q, b"micro")
+        || contains_ascii_ci(q, b"rust")
+        || contains_ascii_ci(q, b"uefi")
+        || contains_ascii_ci(q, b"kernel")
+        || contains_ascii_ci(q, b"sched")
+        || contains_ascii_ci(q, b"sjf")
+        || contains_ascii_ci(q, b"linux")
+        || contains_ascii_ci(q, b"operating")
+    {
+        return 4; // Micro-OS / Kernel / Scheduler
+    }
+    if contains_ascii_ci(q, b"git")
+        || contains_ascii_ci(q, b"hug")
+        || contains_ascii_ci(q, b"iso")
+        || contains_ascii_ci(q, b"repo")
+        || contains_ascii_ci(q, b"download")
+    {
+        return 5; // GitHub / Hugging Face / ISO
+    }
+    if contains_ascii_ci(q, b"wifi")
+        || contains_ascii_ci(q, b"wi-fi")
+        || contains_ascii_ci(q, b"hotspot")
+        || contains_ascii_ci(q, b"dns")
+        || contains_ascii_ci(q, b"ping")
+        || contains_ascii_ci(q, b"network")
+    {
+        return 6; // Wi-Fi / Network
+    }
+    0 // General Web Search
+}
+
+fn get_google_entries(cat: u8) -> [GoogleEntry; 3] {
+    match cat {
+        1 => [
+            GoogleEntry {
+                url: "https://weather.com/en-IN/Bengaluru-FET",
+                title: "Bengaluru, Karnataka - Live Weather & Forecast",
+                snippet1: "24 C Partly Cloudy | Humidity: 62% | Wind: 11 km/h NE",
+                snippet2: "Air Quality: Good (AQI 42) | UV Index: Moderate | Clear tonight",
+                page_lines: [
+                    "Live Regional Weather - Bengaluru South (JAIN FET Campus)",
+                    "Current Condition : 24 C - Partly Cloudy, Light Breeze",
+                    "Feels Like        : 25 C | Dew Point: 16 C",
+                    "Humidity & Wind   : 62% Relative Humidity | 11 km/h NE",
+                    "Precipitation     : 10% chance of evening drizzle",
+                    "Sunrise / Sunset  : 06:24 AM / 05:51 PM IST",
+                    "7-Day Outlook     : Mon 25C | Tue 24C | Wed 26C | Thu 25C",
+                ],
+            },
+            GoogleEntry {
+                url: "https://mausam.imd.gov.in/bengaluru",
+                title: "India Meteorological Department - Karnataka Radar",
+                snippet1: "Satellite telemetry and pressure trends over Bengaluru plateau.",
+                snippet2: "Barometric pressure steady at 1014 hPa with high visibility.",
+                page_lines: [
+                    "IMD Meteorological Bulletin - Bengaluru Urban & Rural",
+                    "Station Code      : VOBG / Bengaluru Observatory",
+                    "Surface Pressure  : 1014 hPa (Steady)",
+                    "Visibility        : 10.0 km Clear Horizon",
+                    "Cloud Cover       : Scattered Cumulus at 2,400 ft",
+                    "UV Radiation      : Moderate (Index 5) during midday",
+                    "Advisory          : Comfortable outdoor campus weather.",
+                ],
+            },
+            GoogleEntry {
+                url: "https://timeanddate.com/weather/india/bengaluru",
+                title: "Hourly Weather & Timezone - IST (UTC+05:30)",
+                snippet1: "Hourly temperature, humidity, and solar angle charts for India.",
+                snippet2: "Synchronized via Micro-OS Hardware RTC clock module.",
+                page_lines: [
+                    "Time & Weather Sync - India Standard Time (UTC+05:30)",
+                    "Morning (09:00)   : 21 C, Sunny Intervals",
+                    "Midday  (13:00)   : 26 C, Mild Breeze",
+                    "Evening (18:00)   : 22 C, Partly Cloudy",
+                    "Night   (23:00)   : 18 C, Calm Winds",
+                    "Hardware Clock    : Active UEFI RuntimeServices GetTime()",
+                    "Micro-OS Link     : Telemetry synced cleanly.",
+                ],
+            },
+        ],
+        2 => [
+            GoogleEntry {
+                url: "https://jainuniversity.ac.in/students/25BTRCL294",
+                title: "Yeddula Vyshnavi (USN: 25BTRCL294) - Student Profile",
+                snippet1: "B.Tech CSE (Section E) | JAIN (Deemed-to-be University), FET.",
+                snippet2: "Lead OS Architect of Micro-OS / VyshOS Bare-Metal Rust Kernel.",
+                page_lines: [
+                    "Verified Academic & Engineering Profile",
+                    "Full Name         : Yeddula Vyshnavi",
+                    "USN / Roll Number : 25BTRCL294 (Section E)",
+                    "Institution       : JAIN (Deemed-to-be University), FET Campus",
+                    "Core Course       : 25PCCS201 - Operating Systems",
+                    "Signature Project : Micro-OS (64-bit Bare-Metal Rust UEFI OS)",
+                    "Open Source       : github.com/YVyshnavi/Micro-OS",
+                ],
+            },
+            GoogleEntry {
+                url: "https://github.com/YVyshnavi/Micro-OS",
+                title: "YVyshnavi/Micro-OS: Rust UEFI 64-bit Graphical OS",
+                snippet1: "Custom #![no_std] UEFI OS with GOP 1080p GUI, PS/2 mouse & shell.",
+                snippet2: "Includes bootable hybrid Micro-OS.iso and VirtualBox VDI builder.",
+                page_lines: [
+                    "GitHub Repository: YVyshnavi / Micro-OS",
+                    "Language          : 100% Bare-Metal Rust (#![no_std])",
+                    "Boot Target       : x86_64-unknown-uefi (BOOTX64.EFI)",
+                    "Desktop Apps      : Google, Terminal, Wi-Fi, Calc, Research, PC",
+                    "Graphics Driver   : UEFI GOP Linear Framebuffer + Mouse Buffer",
+                    "Storage Builder   : FAT16 ESP generator + Hybrid UEFI ISO",
+                    "License           : MIT Open Source Academic Project",
+                ],
+            },
+            GoogleEntry {
+                url: "https://huggingface.co/vyshnavi511/Micro-OS",
+                title: "vyshnavi511/Micro-OS - Bootable ISO Distribution Hub",
+                snippet1: "Download verified bootable UEFI Micro-OS.iso (x86_64) directly.",
+                snippet2: "Compatible with Oracle VirtualBox, QEMU, VMware & real hardware.",
+                page_lines: [
+                    "Hugging Face Hub: vyshnavi511 / Micro-OS",
+                    "Primary Artifact  : Micro-OS.iso (UEFI El Torito Hybrid ISO)",
+                    "ISO Directory     : /ISO/Micro-OS.iso & Root /Micro-OS.iso",
+                    "VM Compatibility  : VirtualBox EFI, VMware Workstation, QEMU",
+                    "USB Flash Tool    : Rufus GPT UEFI Partition Scheme",
+                    "Academic Reports  : CA-3, CA-4, CA-5 & Linux Lab PDFs included",
+                    "Maintainer        : Yeddula Vyshnavi (vyshnavi511)",
+                ],
+            },
+        ],
+        3 => [
+            GoogleEntry {
+                url: "https://fet.jainuniversity.ac.in/academics/25PCCS201",
+                title: "JAIN (Deemed-to-be University) - Faculty of Engineering",
+                snippet1: "School of Computer Science & Engineering - FET Global Campus.",
+                snippet2: "Course 25PCCS201 Operating Systems: Microkernels & Scheduling.",
+                page_lines: [
+                    "JAIN (Deemed-to-be University) - FET Global Campus",
+                    "Location          : Jakkasandra Post, Kanakapura Road, Bengaluru",
+                    "Department        : Computer Science & Engineering (Section E)",
+                    "Featured Course   : 25PCCS201 - Operating Systems",
+                    "Campus Networks   : Jain_Student (Wi-Fi 6) | FET - Students",
+                    "Student Lead      : Yeddula Vyshnavi (USN: 25BTRCL294)",
+                    "Research Focus    : Workload-Aware CPU Scheduling & UEFI Kernels",
+                ],
+            },
+            GoogleEntry {
+                url: "https://portal.jainuniversity.ac.in/wifi-8021x",
+                title: "Campus Wi-Fi 6 (Jain_Student) Network Guide",
+                snippet1: "Enterprise 802.1X EAP-PEAP wireless access across FET labs.",
+                snippet2: "High-speed 1.2 Gbps 5GHz uplink with DNS 172.20.192.1 & 8.8.8.8.",
+                page_lines: [
+                    "JAIN FET Campus Wireless & Lab Connectivity",
+                    "Primary SSID      : Jain_Student (Wi-Fi 6 / 5GHz)",
+                    "Secondary SSID    : FET - Students (VLAN 104)",
+                    "Authentication    : 802.1X Enterprise Student USN Login",
+                    "Subnet Allocation : 172.20.192.0/18 | Gateway 172.20.192.1",
+                    "DNS Resolvers     : 172.20.192.1, 8.8.8.8 (Google Public DNS)",
+                    "Status in OS      : Manage anytime via Micro-OS Wi-Fi Center [W]",
+                ],
+            },
+            GoogleEntry {
+                url: "https://fet.jainuniversity.ac.in/research/schedulers",
+                title: "25PCCS201 OS Research: Workload-Aware Scheduler Paper",
+                snippet1: "Comparative AWT analysis of FCFS, SJF, SRTF, and Round Robin.",
+                snippet2: "Dynamic CV classification reduces Average Waiting Time by 63%.",
+                page_lines: [
+                    "Academic Research Activity - 25PCCS201 Operating Systems",
+                    "Title             : Dynamic Workload-Aware CPU Scheduling",
+                    "Algorithms Tested : FCFS, SJF, SRTF, RR-10, Workload-Aware",
+                    "Rule 1 (Heavy)    : CV > 1.5 -> SRTF for fast short jobs",
+                    "Rule 2 (Batch)    : CV < 1.5 -> SJF minimizes Avg Wait Time",
+                    "Interactive Demo  : Built natively inside Micro-OS Research [R]",
+                    "Author            : Yeddula Vyshnavi (25BTRCL294, Sec E)",
+                ],
+            },
+        ],
+        4 => [
+            GoogleEntry {
+                url: "https://docs.vyshos.org/architecture/uefi-microkernel",
+                title: "Micro-OS / VyshOS v4.5 Bare-Metal UEFI Architecture",
+                snippet1: "Zero-std Rust microkernel booting straight from UEFI Firmware.",
+                snippet2: "Features GOP 1080p framebuffer, dirty-rect mouse, and PS/2 IRQ.",
+                page_lines: [
+                    "VyshOS v4.5 Technical Kernel Specification",
+                    "Execution Mode    : 64-bit x86_64 Long Mode via UEFI Bootloader",
+                    "Memory Safety     : Zero heap bloat (#![no_std] static buffers)",
+                    "Display Pipeline  : Linear GOP Framebuffer + 2x Bitmap Scaling",
+                    "Input Drivers     : UEFI Abs/Simple Pointer + Direct 8042 PS/2",
+                    "Built-in Shell    : vysh-sh interactive CLI + Google Browser",
+                    "Boot Artifact     : BOOTX64.EFI packaged into Micro-OS.iso",
+                ],
+            },
+            GoogleEntry {
+                url: "https://doc.rust-lang.org/nomicon/no-std.html",
+                title: "Building Bare-Metal OS Kernels in Rust (#![no_std])",
+                snippet1: "Compiling for x86_64-unknown-uefi using efiapi entry points.",
+                snippet2: "Deterministic memory layout without OS runtime dependencies.",
+                page_lines: [
+                    "Rust Bare-Metal Systems Programming Reference",
+                    "Crate Attribute   : #![no_std] & #![no_main]",
+                    "ABI Convention    : pub extern \"efiapi\" fn efi_main(...)",
+                    "Target Triple     : x86_64-unknown-uefi (PE32+ Subsystem 10)",
+                    "Framebuffer Ops   : Direct volatile/MMIO u32 BGRA pixel writes",
+                    "Safety Advantage  : Strong type safety across kernel UI state",
+                    "Verified Build    : Zero runtime crashes on VirtualBox EFI.",
+                ],
+            },
+            GoogleEntry {
+                url: "https://osdev.org/UEFI_El_Torito_ISO",
+                title: "UEFI Bootable Hybrid ISO & FAT16 ESP Specification",
+                snippet1: "Creating El Torito efi.img boot partitions using xorriso.",
+                snippet2: "Supports both VirtualBox DVD boot and GPT USB flashing.",
+                page_lines: [
+                    "UEFI Hybrid ISO & Boot Sector Architecture",
+                    "Partition Type    : 0xEF EFI System Partition (FAT16 BPB)",
+                    "Boot Binary Path  : /EFI/BOOT/BOOTX64.EFI",
+                    "ISO Generator     : xorriso -as mkisofs -isohybrid-gpt-basdat",
+                    "Image Footprint   : ~4.5 MB ultra-fast in-memory bootable ISO",
+                    "Emulators Tested  : Oracle VirtualBox 7, QEMU OVMF, VMware",
+                    "Script in Repo    : build_iso.py & src/bin/builder.rs",
+                ],
+            },
+        ],
+        5 => [
+            GoogleEntry {
+                url: "https://github.com/YVyshnavi/Micro-OS",
+                title: "GitHub - YVyshnavi/Micro-OS (Main Source Repository)",
+                snippet1: "Complete Rust source code, ISO builders, VDI tool & PDF reports.",
+                snippet2: "Branch: main | Includes src/main.rs, build_iso.py & docs/.",
+                page_lines: [
+                    "GitHub Repository: https://github.com/YVyshnavi/Micro-OS",
+                    "Kernel Source     : src/main.rs (UEFI Graphical Workstation)",
+                    "VDI Builder       : src/bin/builder.rs (VirtualBox disk.img)",
+                    "ISO Builder       : build_iso.py (Hybrid UEFI Micro-OS.iso)",
+                    "HF Sync Script    : push_to_hf.py (Model Card + ISO uploader)",
+                    "Academic PDFs     : CA-3 Investigation, CA-4 Design, CA-5 Paper",
+                    "Clone Command     : git clone https://github.com/YVyshnavi/Micro-OS",
+                ],
+            },
+            GoogleEntry {
+                url: "https://huggingface.co/vyshnavi511/Micro-OS",
+                title: "Hugging Face - vyshnavi511/Micro-OS (Live ISO Release)",
+                snippet1: "Pre-built bootable Micro-OS.iso ready for instant download.",
+                snippet2: "Includes README model card and full academic project bundle.",
+                page_lines: [
+                    "Hugging Face Hub: https://huggingface.co/vyshnavi511/Micro-OS",
+                    "ISO Download      : Micro-OS.iso & ISO/Micro-OS.iso",
+                    "Format            : Hybrid x86_64 UEFI ISO-9660 + GPT",
+                    "VirtualBox Steps  : New VM (Other 64-bit) -> Enable EFI -> Attach ISO",
+                    "Boot Time         : Instant (< 2 seconds straight to desktop)",
+                    "Desktop Apps      : Google, Terminal, Wi-Fi, Calculator, Research",
+                    "Owner             : vyshnavi511 (Yeddula Vyshnavi)",
+                ],
+            },
+            GoogleEntry {
+                url: "https://virtualbox.org/manual/efi-boot-iso",
+                title: "How to Boot Micro-OS.iso in Oracle VirtualBox / QEMU",
+                snippet1: "Step-by-step EFI firmware toggle guide for 64-bit UEFI OSes.",
+                snippet2: "Attach Micro-OS.iso to Optical Drive and enable EFI checkbox.",
+                page_lines: [
+                    "Quick Guide: Running Micro-OS.iso in VirtualBox",
+                    "Step 1            : Create VM -> Type: Other, Other/Unknown 64-bit",
+                    "Step 2            : Settings -> System -> Check 'Enable EFI'",
+                    "Step 3            : Settings -> Storage -> Attach Micro-OS.iso",
+                    "Step 4            : Click Start -> Micro-OS Desktop boots!",
+                    "Controls          : Mouse click or shortcuts [G][L][W][C][T][S][R]",
+                    "Exit Any Window   : Press [Esc] or click red [X] button.",
+                ],
+            },
+        ],
+        6 => [
+            GoogleEntry {
+                url: "https://micro-os.local/network/wifi-stack",
+                title: "Micro-OS Wireless Driver & Hotspot Link Diagnostics",
+                snippet1: "Adapter: Intel(R) Wi-Fi 6 AX203 (MAC: B8:F7:75:A5:34:0D).",
+                snippet2: "Saved Profiles: Jain_Student, Vyshuuu, FET-Students, Sammi iPhone.",
+                page_lines: [
+                    "Micro-OS Network & Wireless Driver Telemetry",
+                    "Active Controller : Intel(R) Wi-Fi 6 AX203 + e1000 Gigabit NIC",
+                    "DNS Resolvers     : 8.8.8.8 (Google Public DNS), 1.1.1.1",
+                    "Campus Link       : Jain_Student (1.2 Gbps 802.1X Enterprise)",
+                    "Hotspot Link      : Vyshuuu (WPA3) | Sammi's iPhone (WPA2)",
+                    "Shell Commands    : 'wifi scan', 'wifi connect', 'ping 8.8.8.8'",
+                    "GUI Control       : Press [W] to open Wi-Fi & Hotspot Center.",
+                ],
+            },
+            GoogleEntry {
+                url: "https://dns.google/resolve?name=www.google.com",
+                title: "Google Public DNS (8.8.8.8) - Active Resolver Status",
+                snippet1: "ICMP Echo Reply: 12.1ms TTL=118 (0% Packet Loss via Gateway).",
+                snippet2: "IPv4 connectivity verified for Google Chrome Search Engine.",
+                page_lines: [
+                    "Google Public DNS (8.8.8.8 / 8.8.4.4) Diagnostics",
+                    "DNS Resolution    : www.google.com -> 142.250.193.196",
+                    "Average Latency   : 12.1 ms (RTT via Campus/Hotspot GW)",
+                    "Packet Loss       : 0% (3/3 packets acknowledged)",
+                    "Protocol Stack    : IPv4 / UDP / TCP / DNS-over-HTTPS Ready",
+                    "Browser Link      : Google Chrome app online and active.",
+                    "Test in Terminal  : Run 'ping 8.8.8.8' in vysh-sh [T].",
+                ],
+            },
+            GoogleEntry {
+                url: "https://ietf.org/rfc/rfc2131-dhcp",
+                title: "DHCP IPv4 Lease & Gateway Routing Configuration",
+                snippet1: "Automatic subnet mask, gateway router & DNS lease management.",
+                snippet2: "Campus subnet 172.20.192.0/18 | Hotspot subnet 192.168.43.0/24.",
+                page_lines: [
+                    "DHCP IPv4 Network Configuration Reference",
+                    "Jain_Student IP   : 172.20.253.58 / Mask 255.255.192.0",
+                    "Campus Gateway    : 172.20.192.1",
+                    "Vyshuuu Hotspot   : 192.168.43.105 / Gateway 192.168.43.1",
+                    "Sammi Hotspot     : 172.20.10.2 / Gateway 172.20.10.1",
+                    "MAC Address       : B8:F7:75:A5:34:0D",
+                    "Inspect Command   : Type 'ipconfig' in Terminal [T].",
+                ],
+            },
+        ],
+        7 => [
+            GoogleEntry {
+                url: "https://www.google.com/search?q=calculator",
+                title: "Google Instant Calculator & Arithmetic Engine",
+                snippet1: "Computed directly by Micro-OS Search ALU in real time.",
+                snippet2: "Supports +, -, *, / inside Google Search or press [C] for Calc.",
+                page_lines: [
+                    "Google Instant Math & Micro-OS Calculator",
+                    "Supported Ops     : Addition (+), Subtraction (-), Mul (*), Div (/)",
+                    "Example Queries   : 25+17, 144/12, 18*5, 1024-256",
+                    "Built-in App      : Press [C] for full graphical Calculator LCD",
+                    "Precision         : Signed 64-bit integer ALU (i64)",
+                    "Zero Divide Check : Protected with automatic error trapping",
+                    "Tip               : Type any new calculation in search bar above!",
+                ],
+            },
+            GoogleEntry {
+                url: "https://en.wikipedia.org/wiki/Arithmetic_logic_unit",
+                title: "Arithmetic Logic Unit (ALU) - Hardware Computation",
+                snippet1: "Digital circuit performing integer arithmetic and bitwise logic.",
+                snippet2: "Core building block of x86_64 CPUs executing Micro-OS.",
+                page_lines: [
+                    "Wikipedia Summary: Arithmetic Logic Unit (ALU)",
+                    "Function          : Executes integer +, -, *, /, AND, OR, XOR",
+                    "CPU Architecture  : x86_64 Long Mode 64-bit General Registers",
+                    "Hardware Speed    : Single-cycle integer execution @ 2.80 GHz",
+                    "Kernel Usage      : Drives Calculator [C] & Google Instant Math",
+                    "Student Course    : 25PCCS201 Operating Systems / COA",
+                    "Source            : Bare-metal Rust integer arithmetic.",
+                ],
+            },
+            GoogleEntry {
+                url: "https://docs.vyshos.org/apps/calculator",
+                title: "Micro-OS Scientific Calculator App [Shortcut: C]",
+                snippet1: "Clickable 4x4 keypad + full physical keyboard number entry.",
+                snippet2: "Try pressing [C] on desktop for the standalone Calculator window.",
+                page_lines: [
+                    "Micro-OS Native Calculator App Guide",
+                    "Open Shortcut     : Press [C] or click Calculator desktop icon",
+                    "Mouse Input       : Click any digit 0-9, +, -, *, /, =, C",
+                    "Keyboard Input    : Type numbers directly + Enter for result",
+                    "Backspace / Clear : [Backspace] deletes digit, [C] resets state",
+                    "Error Recovery    : Automatic guard against division by zero",
+                    "Status            : Ready in taskbar and desktop.",
+                ],
+            },
+        ],
+        _ => [
+            GoogleEntry {
+                url: "https://en.wikipedia.org/wiki/Google_Search",
+                title: "Wikipedia Encyclopedia - Knowledge Summary & Overview",
+                snippet1: "Comprehensive open-access reference entry matched to your query.",
+                snippet2: "Indexed via Micro-OS Google Search over active Wi-Fi 6 link.",
+                page_lines: [
+                    "Wikipedia Knowledge Reader - Micro-OS Web Edition",
+                    "Topic Match       : Active query indexed across Knowledge Graph",
+                    "Summary           : Verified structured overview & quick facts",
+                    "Transport Link    : DNS 8.8.8.8 via Active Wi-Fi Adapter",
+                    "Related Topics    : Try searching 'weather', 'vyshnavi', 'jain',",
+                    "                    'micro-os', 'github', 'wifi', or '25*4'!",
+                    "Reader Mode       : Lightweight zero-bloat UEFI text rendering.",
+                ],
+            },
+            GoogleEntry {
+                url: "https://www.geeksforgeeks.org/computer-science-projects",
+                title: "GeeksforGeeks - Technical Guides, Code & Explanations",
+                snippet1: "Step-by-step computer science tutorials, examples, and diagrams.",
+                snippet2: "Covers OS Scheduling, Rust Systems, Networking & Algorithms.",
+                page_lines: [
+                    "GeeksforGeeks Technical Documentation Mirror",
+                    "Matched Domain    : Systems Engineering & Computer Science",
+                    "Key Concepts      : Kernel Space, Interrupts, Framebuffers, DNS",
+                    "Practical Demo    : Open Terminal [T] or Research [R] in Micro-OS",
+                    "Example Commands  : 'google weather', 'google rust uefi',",
+                    "                    'ping 8.8.8.8', 'wifi status', 'whoami'",
+                    "Status            : Page loaded cleanly in 0.04 seconds.",
+                ],
+            },
+            GoogleEntry {
+                url: "https://scholar.google.com/jain-fet-25pccs201",
+                title: "Google Scholar - Academic Publications & Course Notes",
+                snippet1: "Peer-reviewed papers & JAIN FET 25PCCS201 Operating Systems.",
+                snippet2: "Click Back to Results or search any topic in the bar above.",
+                page_lines: [
+                    "Google Scholar - Academic & Research Portal",
+                    "University Index  : JAIN (Deemed-to-be University), FET",
+                    "Featured Author   : Yeddula Vyshnavi (USN: 25BTRCL294)",
+                    "Course Reference  : 25PCCS201 - Operating Systems",
+                    "Topics Indexed    : Bare-Metal Microkernels, UEFI GOP Graphics,",
+                    "                    Workload-Aware CPU Scheduling (SJF/SRTF)",
+                    "Access Mode       : Free Campus 802.1X Academic Subscription.",
+                ],
+            },
+        ],
+    }
+}
+
+// ==========================================
 // 5. DESKTOP APPLICATION ICONS
 // ==========================================
 
@@ -945,6 +1611,17 @@ fn draw_icon_research(disp: &Display, x: u32, y: u32) {
     disp.fill(x + 16, y + 26, 20, 2, 0x0094A3B8);
     disp.fill(x + 16, y + 31, 12, 2, 0x0094A3B8);
     draw_text(disp, x + 2, y + 59, "Research [R]", 0x00FFFFFF);
+}
+
+fn draw_icon_google(disp: &Display, x: u32, y: u32) {
+    disp.round_card(x, y, 54, 54, 0x00F8FAFC, 0x003B82F6);
+    // Chrome/Google 4-color arcs around white center
+    disp.fill(x + 15, y + 11, 24, 6, 0x00EA4335); // Red top
+    disp.fill(x + 11, y + 17, 6, 20, 0x00FBBC05); // Yellow left
+    disp.fill(x + 15, y + 37, 22, 6, 0x0034A853); // Green bottom
+    disp.fill(x + 28, y + 24, 15, 6, 0x004285F4); // Blue bar
+    disp.fill(x + 37, y + 24, 6, 15, 0x004285F4); // Blue right stem
+    draw_text(disp, x + 4, y + 59, "Google [G]", 0x00FACC15);
 }
 
 // ==========================================
@@ -1035,7 +1712,7 @@ impl MouseCursorBuffer {
 pub struct OsState {
     pub screen_width: u32,
     pub screen_height: u32,
-    pub active_app: u16,        // 0 = Desktop, 1 = Laptop, 2 = Wi-Fi, 3 = Calc, 4 = Terminal, 5 = Settings, 6 = Research
+    pub active_app: u16,        // 0 = Desktop, 1 = Laptop, 2 = Wi-Fi, 3 = Calc, 4 = Terminal, 5 = Settings, 6 = Research, 7 = Google
     pub mouse_x: u32,
     pub mouse_y: u32,
     pub wifi_connected: bool,
@@ -1049,7 +1726,7 @@ pub struct OsState {
     pub last_minute: u8,
 }
 
-fn click_at(state: &mut OsState, calc: &mut CalculatorState) -> bool {
+fn click_at(state: &mut OsState, calc: &mut CalculatorState, google: &mut GoogleBrowserState) -> bool {
     let x = state.mouse_x;
     let y = state.mouse_y;
 
@@ -1058,11 +1735,182 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState) -> bool {
     let wx = if state.screen_width > ww { (state.screen_width - ww) / 2 } else { 40 };
     let wy = if state.screen_height > wh + 70 { (state.screen_height - 48 - wh) / 2 } else { 35 };
 
+    // Check Start Menu Items if Start Menu is open
+    if state.start_menu_open {
+        let sx = 12;
+        let sy = if state.screen_height > 390 { state.screen_height - 390 } else { 40 };
+        if x >= sx + 10 && x <= sx + 320 && y >= sy + 96 && y < sy + 278 {
+            let row = (y - (sy + 96)) / 26;
+            let app_ids = [b'1', b'2', b'3', b'4', b'5', b'6', b'7'];
+            if (row as usize) < app_ids.len() {
+                state.active_app = app_ids[row as usize] as u16;
+                state.start_menu_open = false;
+                return true;
+            }
+        }
+    }
+
     // Check Window Close Button [X]
     if state.active_app != 0 {
         if x >= wx + ww - 30 && x <= wx + ww && y >= wy && y <= wy + 32 {
             state.active_app = 0;
             return true;
+        }
+    }
+
+    // Check Google Chrome Browser Clicks if Google is open
+    if state.active_app == '7' as u16 {
+        // Toolbar buttons (wy + 40 ..= wy + 66)
+        if y >= wy + 40 && y <= wy + 66 {
+            if x >= wx + 14 && x <= wx + 40 {
+                google.go_back();
+                return true;
+            } else if x >= wx + 44 && x <= wx + 70 {
+                google.go_forward();
+                return true;
+            } else if x >= wx + 74 && x <= wx + 100 {
+                google.go_home();
+                return true;
+            } else if x >= wx + ww - 106 && x <= wx + ww - 14 {
+                if !state.wifi_connected {
+                    state.wifi_connected = true;
+                    if state.wifi_hotspot_id == 0 {
+                        state.wifi_hotspot_id = 1;
+                    }
+                } else {
+                    state.active_app = '2' as u16;
+                }
+                return true;
+            }
+        }
+
+        // Offline recovery buttons
+        if !state.wifi_connected {
+            if x >= wx + 210 && x <= wx + 430 && y >= wy + 275 && y <= wy + 313 {
+                state.wifi_connected = true;
+                if state.wifi_hotspot_id == 0 {
+                    state.wifi_hotspot_id = 1;
+                }
+                return true;
+            } else if x >= wx + 210 && x <= wx + 430 && y >= wy + 325 && y <= wy + 361 {
+                state.active_app = '2' as u16;
+                return true;
+            }
+        } else {
+            match google.page {
+                GooglePage::Home => {
+                    // Clear search input [X]
+                    if x >= wx + 516 && x <= wx + 548 && y >= wy + 166 && y <= wy + 204 {
+                        google.clear();
+                        return true;
+                    }
+                    // [Google Search] button
+                    if x >= wx + 165 && x <= wx + 310 && y >= wy + 218 && y <= wy + 250 {
+                        if google.query_len == 0 {
+                            google.set_and_search(b"Micro-OS");
+                        } else {
+                            google.execute_search();
+                        }
+                        return true;
+                    }
+                    // [I'm Feeling Lucky] button
+                    if x >= wx + 325 && x <= wx + 485 && y >= wy + 218 && y <= wy + 250 {
+                        let lucky: [&[u8]; 6] = [
+                            b"Yeddula Vyshnavi",
+                            b"Weather Bengaluru",
+                            b"JAIN University",
+                            b"Micro-OS Rust",
+                            b"GitHub Micro-OS",
+                            b"25 * 4",
+                        ];
+                        let pick = lucky[(google.search_count as usize) % lucky.len()];
+                        google.set_and_search(pick);
+                        return true;
+                    }
+                    // 6 Quick Bookmark Cards (2 rows x 3 cols)
+                    let bookmarks: [[&[u8]; 3]; 2] = [
+                        [b"JAIN University", b"Yeddula Vyshnavi", b"Weather Bengaluru"],
+                        [b"Micro-OS Rust", b"GitHub Micro-OS", b"Hugging Face ISO"],
+                    ];
+                    for r in 0..2 {
+                        let by = wy + 292 + r as u32 * 54;
+                        for c in 0..3 {
+                            let bx = wx + 44 + c as u32 * 189;
+                            if x >= bx && x <= bx + 174 && y >= by && y <= by + 44 {
+                                google.set_and_search(bookmarks[r][c]);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                GooglePage::Results => {
+                    // Mini Google Logo -> Home
+                    if x >= wx + 20 && x <= wx + 76 && y >= wy + 84 && y <= wy + 114 {
+                        google.go_home();
+                        return true;
+                    }
+                    // Clear [X] inside results search bar
+                    if x >= wx + 476 && x <= wx + 502 && y >= wy + 84 && y <= wy + 114 {
+                        google.clear();
+                        return true;
+                    }
+                    // [Go] search button
+                    if x >= wx + 508 && x <= wx + 580 && y >= wy + 84 && y <= wy + 114 {
+                        google.execute_search();
+                        return true;
+                    }
+                    // Filter Tabs (All, Images, News, Academic)
+                    if y >= wy + 118 && y <= wy + 142 {
+                        if x >= wx + 24 && x <= wx + 84 {
+                            google.active_tab = 0;
+                            return true;
+                        } else if x >= wx + 92 && x <= wx + 172 {
+                            google.active_tab = 1;
+                            return true;
+                        } else if x >= wx + 180 && x <= wx + 250 {
+                            google.active_tab = 2;
+                            return true;
+                        } else if x >= wx + 258 && x <= wx + 358 {
+                            google.active_tab = 3;
+                            return true;
+                        }
+                    }
+                    if google.active_tab == 1 {
+                        // Images Grid (2 rows x 3 cols)
+                        for r in 0..2 {
+                            let iy = wy + 154 + r as u32 * 124;
+                            for c in 0..3 {
+                                let ix = wx + 24 + c as u32 * 198;
+                                if x >= ix && x <= ix + 186 && y >= iy && y <= iy + 112 {
+                                    google.page = GooglePage::Reader(c as u8);
+                                    return true;
+                                }
+                            }
+                        }
+                    } else {
+                        // 3 Search Result Cards
+                        for idx in 0..3 {
+                            let cy = wy + 212 + idx as u32 * 68;
+                            if x >= wx + 24 && x <= wx + 616 && y >= cy && y <= cy + 62 {
+                                google.page = GooglePage::Reader(idx as u8);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                GooglePage::Reader(_) => {
+                    // [< Back to Results]
+                    if x >= wx + 22 && x <= wx + 222 && y >= wy + 84 && y <= wy + 110 {
+                        google.page = GooglePage::Results;
+                        return true;
+                    }
+                    // [Google Home]
+                    if x >= wx + 234 && x <= wx + 374 && y >= wy + 84 && y <= wy + 110 {
+                        google.go_home();
+                        return true;
+                    }
+                }
+            }
         }
     }
 
@@ -1152,6 +2000,9 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState) -> bool {
         } else if y >= 407 && y <= 461 {
             state.active_app = '6' as u16; // Research
             return true;
+        } else if y >= 482 && y <= 536 {
+            state.active_app = '7' as u16; // Google
+            return true;
         }
     }
 
@@ -1160,6 +2011,12 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState) -> bool {
     if y >= ty {
         if x >= 12 && x <= 100 {
             state.start_menu_open = !state.start_menu_open;
+            return true;
+        }
+        // Taskbar Search Box opens Google Search directly!
+        if x >= 110 && x <= 315 {
+            state.active_app = '7' as u16;
+            state.start_menu_open = false;
             return true;
         }
         let icons_x = if state.screen_width > 500 { (state.screen_width - 200) / 2 } else { 330 };
@@ -1183,8 +2040,12 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState) -> bool {
             state.active_app = '5' as u16; // Settings
             state.start_menu_open = false;
             return true;
-        } else if x >= icons_x + 150 && x <= icons_x + 180 {
+        } else if x >= icons_x + 150 && x <= icons_x + 175 {
             state.active_app = '6' as u16; // Research
+            state.start_menu_open = false;
+            return true;
+        } else if x >= icons_x + 180 && x <= icons_x + 205 {
+            state.active_app = '7' as u16; // Google
             state.start_menu_open = false;
             return true;
         }
@@ -1193,7 +2054,317 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState) -> bool {
     false
 }
 
-fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &CalculatorState) {
+fn draw_google_wordmark(disp: &Display, x: u32, y: u32, large: bool) {
+    let letters: [(&str, u32); 6] = [
+        ("G", 0x004285F4),
+        ("o", 0x00EA4335),
+        ("o", 0x00FBBC05),
+        ("g", 0x004285F4),
+        ("l", 0x0034A853),
+        ("e", 0x00EA4335),
+    ];
+    let step = if large { 16 } else { 8 };
+    for i in 0..6 {
+        let (ch, col) = letters[i];
+        if large {
+            draw_text_large(disp, x + i as u32 * step, y, ch, col);
+        } else {
+            draw_text(disp, x + i as u32 * step, y, ch, col);
+        }
+    }
+}
+
+fn render_google_app(
+    disp: &Display,
+    state: &OsState,
+    google: &GoogleBrowserState,
+    wx: u32,
+    wy: u32,
+    ww: u32,
+    wh: u32,
+) {
+    // Chrome Tab Strip Titlebar Text
+    disp.round_card(wx + 12, wy + 5, 195, 28, 0x000F172A, 0x0038BDF8);
+    draw_google_wordmark(disp, wx + 22, wy + 12, false);
+    draw_text(disp, wx + 74, wy + 12, "- Search", 0x00E2E8F0);
+    draw_text(disp, wx + 220, wy + 12, "[Esc] Close", 0x0094A3B8);
+
+    // Browser Navigation Toolbar & URL Omnibox (wy + 36 .. wy + 72)
+    disp.fill(wx + 2, wy + 34, ww - 4, 38, 0x001E293B);
+    disp.fill(wx + 2, wy + 71, ww - 4, 1, 0x00334155);
+
+    disp.round_card(wx + 14, wy + 40, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 23, wy + 46, "<", 0x00E2E8F0);
+
+    disp.round_card(wx + 44, wy + 40, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 53, wy + 46, ">", 0x00E2E8F0);
+
+    disp.round_card(wx + 74, wy + 40, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 83, wy + 46, "H", 0x0038BDF8);
+
+    // URL Omnibox
+    disp.round_card(wx + 108, wy + 40, ww - 222, 26, 0x000F172A, 0x003B82F6);
+    if !state.wifi_connected {
+        draw_text(disp, wx + 118, wy + 46, "chrome://dino - Offline", 0x00F87171);
+    } else {
+        match google.page {
+            GooglePage::Home => {
+                draw_text(disp, wx + 118, wy + 46, "https://www.google.com", 0x0034D399);
+            }
+            GooglePage::Results => {
+                draw_text(disp, wx + 118, wy + 46, "https://www.google.com/search?q=", 0x0034D399);
+                let show_len = if google.active_query_len > 19 { 19 } else { google.active_query_len };
+                if let Ok(q) = core::str::from_utf8(&google.active_query_buf[..show_len]) {
+                    draw_text(disp, wx + 374, wy + 46, q, 0x00FFFFFF);
+                }
+            }
+            GooglePage::Reader(idx) => {
+                let active_q = &google.active_query_buf[..google.active_query_len];
+                let cat = classify_google_query(active_q);
+                let entries = get_google_entries(cat);
+                let e = entries[(idx as usize) % 3];
+                let max_c = 48;
+                let ulen = if e.url.len() > max_c { max_c } else { e.url.len() };
+                draw_text(disp, wx + 118, wy + 46, &e.url[..ulen], 0x0038BDF8);
+            }
+        }
+    }
+
+    // Online / Offline Status Pill
+    if state.wifi_connected {
+        disp.round_card(wx + ww - 106, wy + 40, 92, 26, 0x00134E4A, 0x002DD4BF);
+        draw_text(disp, wx + ww - 96, wy + 46, "* ONLINE", 0x0034D399);
+    } else {
+        disp.round_card(wx + ww - 106, wy + 40, 92, 26, 0x00450A0A, 0x00EF4444);
+        draw_text(disp, wx + ww - 98, wy + 46, "! OFFLINE", 0x00FCA5A5);
+    }
+
+    // Browser Viewport (Light Google Canvas inside Chrome Window)
+    disp.fill(wx + 6, wy + 72, ww - 12, wh - 96, 0x00F8FAFC);
+
+    if !state.wifi_connected {
+        // Offline Dino Page
+        disp.round_card(wx + 90, wy + 100, 460, 285, 0x00FFFFFF, 0x00CBD5E1);
+        // Pixel Dino badge
+        disp.fill(wx + 296, wy + 118, 48, 40, 0x00334155);
+        disp.fill(wx + 318, wy + 124, 6, 6, 0x00FFFFFF);
+        disp.fill(wx + 288, wy + 144, 16, 14, 0x00334155);
+        draw_text_large(disp, wx + 228, wy + 172, "No internet", 0x000F172A);
+        draw_text(disp, wx + 132, wy + 216, "Your Wi-Fi radio is disconnected in Micro-OS.", 0x00475569);
+        draw_text(disp, wx + 140, wy + 238, "Connect to Wi-Fi to browse Google Search.", 0x0064748B);
+
+        disp.round_card(wx + 210, wy + 275, 220, 38, 0x001A73E8, 0x001557B0);
+        draw_text(disp, wx + 252, wy + 287, "Connect Wi-Fi Now", 0x00FFFFFF);
+
+        disp.round_card(wx + 210, wy + 325, 220, 36, 0x00E2E8F0, 0x0094A3B8);
+        draw_text(disp, wx + 244, wy + 336, "Open Wi-Fi Center", 0x000F172A);
+    } else {
+        match google.page {
+            GooglePage::Home => {
+                // Top right Gmail / Images / Avatar links
+                draw_text(disp, wx + 458, wy + 84, "Gmail  Images", 0x00475569);
+                disp.round_card(wx + 576, wy + 79, 34, 24, 0x001A73E8, 0x001557B0);
+                draw_text(disp, wx + 585, wy + 84, "YV", 0x00FFFFFF);
+
+                // Iconic 2x Google Wordmark
+                draw_google_wordmark(disp, wx + 272, wy + 114, true);
+
+                // Search Box Pill
+                disp.round_card(wx + 86, wy + 166, 468, 38, 0x00FFFFFF, 0x0094A3B8);
+                draw_text(disp, wx + 100, wy + 178, "Q", 0x004285F4);
+                if google.query_len > 0 {
+                    if let Ok(q) = core::str::from_utf8(&google.query_buf[..google.query_len]) {
+                        draw_text(disp, wx + 122, wy + 178, q, 0x000F172A);
+                    }
+                } else {
+                    draw_text(disp, wx + 122, wy + 178, "Search Google or type math (e.g. 25*4)...", 0x0094A3B8);
+                }
+                // Text Cursor Bar
+                let cx = wx + 122 + (google.query_len as u32 * 8);
+                if cx < wx + 514 {
+                    disp.fill(cx, wy + 176, 2, 18, 0x001A73E8);
+                }
+                // Clear [X]
+                if google.query_len > 0 {
+                    draw_text(disp, wx + 528, wy + 178, "X", 0x0064748B);
+                }
+
+                // [Google Search] & [I'm Feeling Lucky]
+                disp.round_card(wx + 165, wy + 218, 145, 32, 0x00E2E8F0, 0x00CBD5E1);
+                draw_text(disp, wx + 185, wy + 227, "Google Search", 0x001E293B);
+
+                disp.round_card(wx + 325, wy + 218, 160, 32, 0x00E2E8F0, 0x00CBD5E1);
+                draw_text(disp, wx + 337, wy + 227, "I'm Feeling Lucky", 0x001E293B);
+
+                // Quick Bookmarks Header
+                draw_text(disp, wx + 44, wy + 270, "Quick Bookmarks (Click any card or type above + [Enter]):", 0x00475569);
+
+                let cards: [[(&str, &str, u32); 3]; 2] = [
+                    [
+                        ("JAIN University", "FET Campus Info", 0x004285F4),
+                        ("Yeddula Vyshnavi", "USN: 25BTRCL294", 0x0034A853),
+                        ("Weather Today", "Bengaluru Live", 0x00F59E0B),
+                    ],
+                    [
+                        ("Micro-OS Kernel", "Rust UEFI + SJF", 0x007C3AED),
+                        ("GitHub Repo", "YVyshnavi/Micro-OS", 0x000F172A),
+                        ("Hugging Face", "Bootable ISO Hub", 0x00EA4335),
+                    ],
+                ];
+                for r in 0..2 {
+                    let by = wy + 292 + r as u32 * 54;
+                    for c in 0..3 {
+                        let bx = wx + 44 + c as u32 * 189;
+                        let (title, sub, accent) = cards[r][c];
+                        disp.round_card(bx, by, 174, 44, 0x00FFFFFF, 0x00CBD5E1);
+                        disp.fill(bx, by, 5, 44, accent);
+                        draw_text(disp, bx + 12, by + 8, title, 0x000F172A);
+                        draw_text(disp, bx + 12, by + 24, sub, 0x0064748B);
+                    }
+                }
+            }
+            GooglePage::Results => {
+                // Mini Google Logo + Results Search Bar + [Go]
+                draw_google_wordmark(disp, wx + 22, wy + 92, false);
+                disp.round_card(wx + 82, wy + 84, 420, 30, 0x00FFFFFF, 0x0094A3B8);
+                if google.query_len > 0 {
+                    let qlen = if google.query_len > 45 { 45 } else { google.query_len };
+                    if let Ok(q) = core::str::from_utf8(&google.query_buf[..qlen]) {
+                        draw_text(disp, wx + 92, wy + 92, q, 0x000F172A);
+                    }
+                    let cx = wx + 92 + (qlen as u32 * 8);
+                    if cx < wx + 474 {
+                        disp.fill(cx, wy + 90, 2, 16, 0x001A73E8);
+                    }
+                    draw_text(disp, wx + 484, wy + 92, "X", 0x0064748B);
+                } else {
+                    draw_text(disp, wx + 92, wy + 92, "Type new query...", 0x0094A3B8);
+                }
+
+                disp.round_card(wx + 508, wy + 84, 72, 30, 0x001A73E8, 0x001557B0);
+                draw_text(disp, wx + 520, wy + 92, "Search", 0x00FFFFFF);
+
+                // Filter Tabs Row
+                let tab_names = ["All", "Images", "News", "Academic"];
+                let tab_x = [wx + 24, wx + 92, wx + 180, wx + 258];
+                let tab_w = [60, 80, 70, 100];
+                for t in 0..4 {
+                    let active = google.active_tab == t as u8;
+                    let bg = if active { 0x00E0F2FE } else { 0x00F1F5F9 };
+                    let fg = if active { 0x001A73E8 } else { 0x00475569 };
+                    disp.round_card(tab_x[t], wy + 118, tab_w[t], 22, bg, 0x00CBD5E1);
+                    draw_text(disp, tab_x[t] + 10, wy + 122, tab_names[t], fg);
+                    if active {
+                        disp.fill(tab_x[t], wy + 138, tab_w[t], 2, 0x001A73E8);
+                    }
+                }
+                draw_text(disp, wx + 372, wy + 123, "About 1,420,000 results (0.04s)", 0x0064748B);
+
+                let active_q = &google.active_query_buf[..google.active_query_len];
+                let cat = classify_google_query(active_q);
+                let entries = get_google_entries(cat);
+
+                if google.active_tab == 1 {
+                    // Images Tab: 6 Visual Preview Cards
+                    let img_cols = [0x003B82F6, 0x0010B981, 0x00F59E0B, 0x008B5CF6, 0x00EF4444, 0x000D9488];
+                    let img_tags = ["Diagram View", "Architecture", "Live Telemetry", "Campus Snapshot", "Kernel Capture", "Reference Doc"];
+                    for r in 0..2 {
+                        let iy = wy + 154 + r as u32 * 124;
+                        for c in 0..3 {
+                            let idx = r * 3 + c;
+                            let ix = wx + 24 + c as u32 * 198;
+                            disp.round_card(ix, iy, 186, 112, 0x00FFFFFF, 0x00CBD5E1);
+                            disp.fill(ix + 8, iy + 8, 170, 68, img_cols[idx]);
+                            disp.fill(ix + 18, iy + 20, 40, 40, 0x00F8FAFC);
+                            draw_text(disp, ix + 68, iy + 34, img_tags[idx], 0x00FFFFFF);
+                            let tlen = if entries[c].title.len() > 21 { 21 } else { entries[c].title.len() };
+                            draw_text(disp, ix + 8, iy + 86, &entries[c].title[..tlen], 0x000F172A);
+                        }
+                    }
+                } else {
+                    // Top Knowledge / Answer Card (wy + 148 .. wy + 204)
+                    disp.round_card(wx + 24, wy + 148, 592, 56, 0x00EFF6FF, 0x0060A5FA);
+                    match cat {
+                        7 => {
+                            let ans = eval_google_math(active_q).unwrap_or(0);
+                            draw_text(disp, wx + 36, wy + 156, "Google Instant Calculator Result:", 0x001D4ED8);
+                            let mut num_buf = [0u8; 24];
+                            let nlen = format_i64(ans, &mut num_buf);
+                            if let Ok(s) = core::str::from_utf8(&num_buf[..nlen]) {
+                                draw_text_large(disp, wx + 36, wy + 172, s, 0x000F172A);
+                            }
+                        }
+                        1 => {
+                            draw_text(disp, wx + 36, wy + 156, "Weather | Bengaluru South (JAIN FET) - LIVE", 0x00B45309);
+                            draw_text(disp, wx + 36, wy + 176, "24 C Partly Cloudy | Humidity: 62% | Wind: 11 km/h NE | AQI 42", 0x000F172A);
+                        }
+                        2 => {
+                            draw_text(disp, wx + 36, wy + 156, "Verified Student Card: Yeddula Vyshnavi (USN: 25BTRCL294)", 0x00047857);
+                            draw_text(disp, wx + 36, wy + 176, "B.Tech CSE Sec E | JAIN FET | Course: 25PCCS201 Operating Systems", 0x000F172A);
+                        }
+                        3 => {
+                            draw_text(disp, wx + 36, wy + 156, "Institution Panel: JAIN (Deemed-to-be University), FET Campus", 0x001D4ED8);
+                            draw_text(disp, wx + 36, wy + 176, "Global Campus Bengaluru | Wi-Fi: Jain_Student | OS Lab Active", 0x000F172A);
+                        }
+                        4 => {
+                            draw_text(disp, wx + 36, wy + 156, "Micro-OS Kernel Info: 64-bit Bare-Metal Rust UEFI Workstation", 0x006D28D9);
+                            draw_text(disp, wx + 36, wy + 176, "Linear 32bpp GOP Graphics + Dirty-Rect Cursor + SJF Scheduler", 0x000F172A);
+                        }
+                        _ => {
+                            draw_text(disp, wx + 36, wy + 156, "Google Web Search Results (Click any result below to open):", 0x001D4ED8);
+                            draw_text(disp, wx + 36, wy + 176, "Query:", 0x00475569);
+                            let qlen = if google.active_query_len > 50 { 50 } else { google.active_query_len };
+                            if let Ok(q) = core::str::from_utf8(&google.active_query_buf[..qlen]) {
+                                draw_text(disp, wx + 92, wy + 176, q, 0x000F172A);
+                            }
+                        }
+                    }
+
+                    // 3 Clickable Search Result Cards
+                    for idx in 0..3 {
+                        let cy = wy + 212 + idx as u32 * 68;
+                        let e = entries[idx];
+                        disp.round_card(wx + 24, cy, 592, 62, 0x00FFFFFF, 0x00CBD5E1);
+                        draw_text(disp, wx + 34, cy + 6, e.url, 0x00047857);
+                        draw_text(disp, wx + 34, cy + 22, e.title, 0x001A0DAB);
+                        let snip = if google.active_tab == 2 { e.snippet2 } else { e.snippet1 };
+                        draw_text(disp, wx + 34, cy + 40, snip, 0x00475569);
+                    }
+                }
+            }
+            GooglePage::Reader(idx) => {
+                let active_q = &google.active_query_buf[..google.active_query_len];
+                let cat = classify_google_query(active_q);
+                let entries = get_google_entries(cat);
+                let e = entries[(idx as usize) % 3];
+
+                // Navigation Back Buttons inside Page
+                disp.round_card(wx + 22, wy + 84, 200, 26, 0x001A73E8, 0x001557B0);
+                draw_text(disp, wx + 36, wy + 90, "< Back to Results", 0x00FFFFFF);
+
+                disp.round_card(wx + 234, wy + 84, 140, 26, 0x00E2E8F0, 0x0094A3B8);
+                draw_text(disp, wx + 256, wy + 90, "Google Home", 0x000F172A);
+
+                // Opened Webpage Content Box
+                disp.round_card(wx + 22, wy + 120, 596, 294, 0x00FFFFFF, 0x00CBD5E1);
+                disp.fill(wx + 22, wy + 120, 596, 52, 0x000F172A);
+                draw_text(disp, wx + 36, wy + 130, e.title, 0x0038BDF8);
+                draw_text(disp, wx + 36, wy + 148, e.url, 0x0034D399);
+
+                for line_idx in 0..7 {
+                    let ly = wy + 186 + line_idx as u32 * 30;
+                    draw_text(disp, wx + 36, ly, e.page_lines[line_idx], 0x001E293B);
+                }
+            }
+        }
+    }
+
+    // Footer Status Strip inside Google Chrome
+    disp.fill(wx + 6, wy + wh - 24, ww - 12, 20, 0x000F172A);
+    draw_text(disp, wx + 16, wy + wh - 20, "Google Chrome for Micro-OS | Type to search, click cards, or press [Esc]", 0x0094A3B8);
+}
+
+fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &CalculatorState, google: &GoogleBrowserState) {
     let base_color = if state.theme_mode == 0 { 0x000A192F } else { 0x00050814 };
     for y in 0..disp.height {
         let shade = (y * 28 / disp.height) as u32;
@@ -1206,8 +2377,12 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
     // Top Helper Banner with ALL SHORTCUTS!
     disp.fill(0, 0, disp.width, 24, 0x000F172A);
     disp.fill(0, 23, disp.width, 1, 0x00334155);
-    draw_text(disp, 12, 8, "Shortcuts: [L] Laptop | [W] Wi-Fi | [C] Calc | [T] Terminal | [S] Settings | [R] Research | [Esc] Close", 0x0038BDF8);
-    draw_text(disp, disp.width - 480, 8, "Touchpad / Mousepad: Active", 0x0034D399);
+    if disp.width >= 1400 {
+        draw_text(disp, 12, 8, "Shortcuts: [G] Google | [L] Laptop | [W] Wi-Fi | [C] Calc | [T] Terminal | [S] Settings | [R] Research | [Esc] Close", 0x0038BDF8);
+    } else {
+        draw_text(disp, 12, 8, "Keys: [G]Google [L]PC [W]WiFi [C]Calc [T]Term [S]Set [R]Res [Esc]Close", 0x0038BDF8);
+    }
+    draw_text(disp, disp.width - 450, 8, "Mouse/Touch: Active", 0x0034D399);
     draw_text(disp, disp.width - 240, 8, "Student: Yeddula Vyshnavi", 0x0034D399);
 
     // Left Icon Column
@@ -1217,6 +2392,7 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
     draw_icon_calc(disp,     26, 257);
     draw_icon_settings(disp, 26, 332);
     draw_icon_research(disp, 26, 407);
+    draw_icon_google(disp,   26, 482);
 
     // Windows
     if state.active_app != 0 {
@@ -1499,6 +2675,13 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
                 draw_text(disp, wx + 160 + widths[p], py + 4, "AWT Optimized", 0x0094A3B8);
             }
         }
+
+        // ==========================================
+        // APP 7: GOOGLE CHROME & SEARCH ENGINE
+        // ==========================================
+        else if state.active_app == '7' as u16 {
+            render_google_app(disp, state, google, wx, wy, ww, wh);
+        }
     }
 
     // Windows 11 Start Menu Popup (if open)
@@ -1525,6 +2708,7 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
         draw_text(disp, sx + 18, sy + 178, "[T] Terminal (vysh-sh)", 0x0022C55E);
         draw_text(disp, sx + 18, sy + 204, "[S] Settings & System Info", 0x00FFFFFF);
         draw_text(disp, sx + 18, sy + 230, "[R] Research Scheduler (PDF)", 0x00A78BFA);
+        draw_text(disp, sx + 18, sy + 256, "[G] Google Chrome & Search", 0x00FACC15);
 
         disp.fill(sx, sy + 288, sw, 1, 0x00334155);
         draw_text(disp, sx + 18, sy + 304, "[*] Universal Close: Press [Esc] or [F4]", 0x0094A3B8);
@@ -1544,9 +2728,9 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
     disp.fill(27, ty + 21, 5, 5, 0x00F59E0B);
     draw_text(disp, 38, ty + 18, "Start", 0x00FFFFFF);
 
-    // Search Box
+    // Search Box (Click opens Google!)
     disp.round_card(110, ty + 6, 205, 36, 0x001E293B, 0x00475569);
-    draw_text(disp, 122, ty + 18, "Search apps, wifi, files...", 0x0094A3B8);
+    draw_text(disp, 122, ty + 18, "Search Google [G]...", 0x0094A3B8);
 
     // Centered Pinned Icons on Taskbar
     let icons_x = if disp.width > 500 { (disp.width - 200) / 2 } else { 330 };
@@ -1556,9 +2740,17 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
     disp.fill(icons_x + 90,  ty + 14, 20, 20, 0x002563EB); // Calc
     disp.fill(icons_x + 120, ty + 14, 20, 20, 0x00475569); // Settings
     disp.fill(icons_x + 150, ty + 14, 20, 20, 0x007C3AED); // Research
+    // Google Chrome Icon
+    disp.fill(icons_x + 180, ty + 14, 20, 20, 0x00F8FAFC);
+    disp.fill(icons_x + 184, ty + 17, 12, 3,  0x00EA4335);
+    disp.fill(icons_x + 183, ty + 20, 3,  8,  0x00FBBC05);
+    disp.fill(icons_x + 184, ty + 28, 11, 3,  0x0034A853);
+    disp.fill(icons_x + 190, ty + 23, 7,  5,  0x004285F4);
 
     if state.active_app == '4' as u16 {
         disp.fill(icons_x, ty + 38, 20, 2, 0x0022C55E);
+    } else if state.active_app == '7' as u16 {
+        disp.fill(icons_x + 180, ty + 38, 20, 2, 0x00FACC15);
     } else if state.active_app >= '1' as u16 && state.active_app <= '6' as u16 {
         let order = if state.active_app == '2' as u16 { 1 }
                     else if state.active_app == '1' as u16 { 2 }
@@ -1830,13 +3022,14 @@ pub extern "efiapi" fn efi_main(
 
             let mut term = TerminalEngine::new();
             let mut calc = CalculatorState::new();
+            let mut google = GoogleBrowserState::new();
 
             let mut hw_mouse = Ps2Mouse::new();
             hw_mouse.init();
             let mut was_mouse_pressed = false;
 
             update_time(rt, &mut state);
-            render_os(&display, &state, &term, &calc);
+            render_os(&display, &state, &term, &calc, &google);
 
             let mut mouse_buf = MouseCursorBuffer::new();
             mouse_buf.draw(&display, state.mouse_x, state.mouse_y);
@@ -1899,7 +3092,7 @@ pub extern "efiapi" fn efi_main(
                     }
 
                     if mouse_clicked && !was_mouse_pressed {
-                        if click_at(&mut state, &mut calc) {
+                        if click_at(&mut state, &mut calc, &mut google) {
                             screen_needs_render = true;
                         }
                     }
@@ -1950,7 +3143,7 @@ pub extern "efiapi" fn efi_main(
 
                         let is_pressed = (abs_state.active_buttons & 1) != 0;
                         if is_pressed && !was_abs_pressed {
-                            if click_at(&mut state, &mut calc) {
+                            if click_at(&mut state, &mut calc, &mut google) {
                                 screen_needs_render = true;
                             }
                         }
@@ -1975,7 +3168,7 @@ pub extern "efiapi" fn efi_main(
                             moved = true;
                         }
                         if p_state.left_button && !was_rel_pressed {
-                            if click_at(&mut state, &mut calc) {
+                            if click_at(&mut state, &mut calc, &mut google) {
                                 screen_needs_render = true;
                             }
                         }
@@ -2000,7 +3193,7 @@ pub extern "efiapi" fn efi_main(
                     // 2. When TERMINAL is ACTIVE, handle full shell keyboard typing!
                     else if state.active_app == '4' as u16 {
                         if key.unicode_char == 13 || key.unicode_char == b'\n' as u16 {
-                            term.execute(&mut state);
+                            term.execute(&mut state, &mut google);
                             screen_needs_render = true;
                         } else if key.unicode_char == 8 {
                             if term.input_len > 0 {
@@ -2013,6 +3206,26 @@ pub extern "efiapi" fn efi_main(
                                 term.input_len += 1;
                                 screen_needs_render = true;
                             }
+                        }
+                    }
+                    // 2B. When GOOGLE CHROME is ACTIVE, handle search typing (including Space!), Backspace & Enter!
+                    else if state.active_app == '7' as u16 && key.unicode_char != 0 {
+                        if key.unicode_char == 13 || key.unicode_char == b'\n' as u16 {
+                            if google.query_len == 0 && google.page == GooglePage::Home {
+                                google.set_and_search(b"Micro-OS");
+                            } else {
+                                google.execute_search();
+                            }
+                            screen_needs_render = true;
+                        } else if key.unicode_char == 8 {
+                            google.backspace();
+                            screen_needs_render = true;
+                        } else if key.unicode_char >= 32 && key.unicode_char <= 126 {
+                            if let GooglePage::Reader(_) = google.page {
+                                google.page = GooglePage::Results;
+                            }
+                            google.input_char(key.unicode_char as u8);
+                            screen_needs_render = true;
                         }
                     }
                     // 3. ARROW KEYS ALWAYS MOVE THE MOUSE CURSOR AS RELIABLE BACKUP!
@@ -2029,9 +3242,9 @@ pub extern "efiapi" fn efi_main(
                         if state.mouse_x < display.width - 25 { state.mouse_x += 25; }
                         moved = true;
                     }
-                    // 4. SPACE KEY CLICKS UNDER CURSOR (When outside Terminal)!
+                    // 4. SPACE KEY CLICKS UNDER CURSOR (When outside Terminal/Google)!
                     else if key.unicode_char == b' ' as u16 {
-                        if click_at(&mut state, &mut calc) {
+                        if click_at(&mut state, &mut calc, &mut google) {
                             screen_needs_render = true;
                         }
                     }
@@ -2118,6 +3331,13 @@ pub extern "efiapi" fn efi_main(
                             state.start_menu_open = false;
                             screen_needs_render = true;
                         }
+                        // [G] -> Google Chrome & Search
+                        else if key.unicode_char == 'g' as u16 || key.unicode_char == 'G' as u16
+                                || key.unicode_char == '7' as u16 {
+                            state.active_app = '7' as u16;
+                            state.start_menu_open = false;
+                            screen_needs_render = true;
+                        }
                         // [Tab] -> Toggle Start Menu
                         else if key.unicode_char == 9 {
                             state.start_menu_open = !state.start_menu_open;
@@ -2128,7 +3348,7 @@ pub extern "efiapi" fn efi_main(
 
                 // 5. Blit screen or dirty-rect cursor update
                 if screen_needs_render {
-                    render_os(&display, &state, &term, &calc);
+                    render_os(&display, &state, &term, &calc, &google);
                     mouse_buf.has_saved = false;
                     mouse_buf.draw(&display, state.mouse_x, state.mouse_y);
                 } else if moved {

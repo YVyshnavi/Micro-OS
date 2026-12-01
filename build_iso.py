@@ -26,6 +26,8 @@ def build_iso():
     print(f"📦 Kernel Binary: {len(efi_bytes)} bytes")
 
     # Build 4 MB FAT16 EFI boot image (8192 sectors of 512 bytes)
+    # Using 1 sector/cluster (512 bytes) gives 8092 data clusters (>= 4085),
+    # which satisfies the strict Microsoft FAT16 threshold in UEFI FatDxe.
     total_sectors = 8192
     img = bytearray(total_sectors * 512)
 
@@ -33,7 +35,7 @@ def build_iso():
     img[0:3] = b"\xEB\x3C\x90"
     img[3:11] = b"MSWIN4.1"
     img[11:13] = (512).to_bytes(2, "little")
-    img[13] = 4  # 4 sectors per cluster (2048 bytes)
+    img[13] = 1  # 1 sector per cluster (512 bytes) -> 8092 clusters (true FAT16)
     img[14:16] = (4).to_bytes(2, "little")  # 4 reserved sectors
     img[16] = 2  # 2 FAT tables
     img[17:19] = (512).to_bytes(2, "little")  # 512 root entries
@@ -56,7 +58,7 @@ def build_iso():
     fat[4:6] = (0xFFFF).to_bytes(2, "little")  # Cluster 2: EFI dir
     fat[6:8] = (0xFFFF).to_bytes(2, "little")  # Cluster 3: BOOT dir
 
-    cluster_count = (len(efi_bytes) + 2047) // 2048
+    cluster_count = (len(efi_bytes) + 511) // 512
     for i in range(cluster_count):
         cluster = 4 + i
         next_val = cluster + 1 if i + 1 < cluster_count else 0xFFFF
@@ -79,15 +81,15 @@ def build_iso():
     img[data_offset + 11] = 0x10
     img[data_offset + 26 : data_offset + 28] = (3).to_bytes(2, "little")
 
-    # 5. Cluster 3: BOOTX64.EFI entry inside BOOT
-    c3_offset = data_offset + 2048
+    # 5. Cluster 3: BOOTX64.EFI entry inside BOOT (1 cluster = 512 bytes)
+    c3_offset = data_offset + 512
     img[c3_offset : c3_offset + 11] = b"BOOTX64 EFI"
     img[c3_offset + 11] = 0x20
     img[c3_offset + 26 : c3_offset + 28] = (4).to_bytes(2, "little")
     img[c3_offset + 28 : c3_offset + 32] = len(efi_bytes).to_bytes(4, "little")
 
     # 6. Cluster 4+: kernel binary data
-    c4_offset = data_offset + 4096
+    c4_offset = data_offset + 1024
     img[c4_offset : c4_offset + len(efi_bytes)] = efi_bytes
 
     # 7. Write staging directory
