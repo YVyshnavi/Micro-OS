@@ -897,17 +897,29 @@ impl TerminalEngine {
 }
 
 // ==========================================
-// 4B. INTERACTIVE GOOGLE CHROME & SEARCH ENGINE
+// 4B. INTERACTIVE GOOGLE CHROME & MULTI-TAB ENGINE
 // ==========================================
 
 const GOOGLE_QUERY_MAX: usize = 52;
-const GOOGLE_HISTORY_MAX: usize = 8;
+const GOOGLE_HISTORY_MAX: usize = 6;
+const CHROME_MAX_TABS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum GooglePage {
     Home,
     Results,
     Reader(u8),
+    Gmail,
+    YouTube,
+    GitHub,
+    Maps,
+    History,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ChromeFocus {
+    SearchBox,
+    UrlBar,
 }
 
 #[derive(Clone, Copy)]
@@ -920,128 +932,366 @@ pub struct GoogleEntry {
 }
 
 #[derive(Clone, Copy)]
-pub struct GoogleBrowserState {
+pub struct ChromeTab {
+    pub page: GooglePage,
     pub query_buf: [u8; GOOGLE_QUERY_MAX],
     pub query_len: usize,
     pub active_query_buf: [u8; GOOGLE_QUERY_MAX],
     pub active_query_len: usize,
-    pub page: GooglePage,
-    pub active_tab: u8, // 0 = All, 1 = Images, 2 = News, 3 = Academic
-    pub search_count: u32,
-    pub history: [[u8; GOOGLE_QUERY_MAX]; GOOGLE_HISTORY_MAX],
+    pub url_buf: [u8; GOOGLE_QUERY_MAX],
+    pub url_len: usize,
+    pub filter_tab: u8,   // 0=All, 1=Images, 2=News, 3=Academic
+    pub sub_id: u8,       // Selected email / video / file / map pin
+    pub yt_playing: bool, // YouTube player state
+    pub map_zoom: u8,     // Maps zoom level (1..=3)
+    pub history_pages: [GooglePage; GOOGLE_HISTORY_MAX],
+    pub history_queries: [[u8; GOOGLE_QUERY_MAX]; GOOGLE_HISTORY_MAX],
     pub history_lens: [usize; GOOGLE_HISTORY_MAX],
     pub history_count: usize,
     pub history_pos: usize,
 }
 
-impl GoogleBrowserState {
+impl ChromeTab {
     pub fn new() -> Self {
-        Self {
+        let mut t = Self {
+            page: GooglePage::Home,
             query_buf: [b' '; GOOGLE_QUERY_MAX],
             query_len: 0,
             active_query_buf: [b' '; GOOGLE_QUERY_MAX],
             active_query_len: 0,
-            page: GooglePage::Home,
-            active_tab: 0,
-            search_count: 0,
-            history: [[b' '; GOOGLE_QUERY_MAX]; GOOGLE_HISTORY_MAX],
+            url_buf: [b' '; GOOGLE_QUERY_MAX],
+            url_len: 0,
+            filter_tab: 0,
+            sub_id: 0,
+            yt_playing: false,
+            map_zoom: 2,
+            history_pages: [GooglePage::Home; GOOGLE_HISTORY_MAX],
+            history_queries: [[b' '; GOOGLE_QUERY_MAX]; GOOGLE_HISTORY_MAX],
             history_lens: [0; GOOGLE_HISTORY_MAX],
-            history_count: 0,
+            history_count: 1,
             history_pos: 0,
+        };
+        t.sync_url_from_site();
+        t
+    }
+
+    pub fn set_url_bytes(&mut self, s: &[u8]) {
+        let len = if s.len() > GOOGLE_QUERY_MAX { GOOGLE_QUERY_MAX } else { s.len() };
+        self.url_buf = [b' '; GOOGLE_QUERY_MAX];
+        for i in 0..len {
+            self.url_buf[i] = s[i];
+        }
+        self.url_len = len;
+    }
+
+    pub fn sync_url_from_site(&mut self) {
+        match self.page {
+            GooglePage::Home => self.set_url_bytes(b"https://www.google.com"),
+            GooglePage::Gmail => self.set_url_bytes(b"https://mail.google.com/mail/#inbox"),
+            GooglePage::YouTube => self.set_url_bytes(b"https://www.youtube.com/watch?v=micro-os"),
+            GooglePage::GitHub => self.set_url_bytes(b"https://github.com/YVyshnavi/Micro-OS"),
+            GooglePage::Maps => self.set_url_bytes(b"https://maps.google.com/@12.6418,77.4396"),
+            GooglePage::History => self.set_url_bytes(b"chrome://history"),
+            GooglePage::Results | GooglePage::Reader(_) => {
+                let prefix = b"https://www.google.com/search?q=";
+                self.url_buf = [b' '; GOOGLE_QUERY_MAX];
+                for i in 0..prefix.len() {
+                    self.url_buf[i] = prefix[i];
+                }
+                let rem = GOOGLE_QUERY_MAX - prefix.len();
+                let qlen = if self.active_query_len > rem { rem } else { self.active_query_len };
+                for i in 0..qlen {
+                    self.url_buf[prefix.len() + i] = self.active_query_buf[i];
+                }
+                self.url_len = prefix.len() + qlen;
+            }
         }
     }
 
-    pub fn input_char(&mut self, ch: u8) {
-        if self.query_len < GOOGLE_QUERY_MAX && ch >= 32 && ch <= 126 {
-            self.query_buf[self.query_len] = ch;
-            self.query_len += 1;
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        if self.query_len > 0 {
-            self.query_len -= 1;
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.query_len = 0;
-    }
-
-    pub fn go_home(&mut self) {
-        self.page = GooglePage::Home;
-    }
-
-    pub fn execute_search(&mut self) {
-        if self.query_len == 0 {
-            self.go_home();
-            return;
-        }
-        self.active_query_buf = self.query_buf;
-        self.active_query_len = self.query_len;
-        self.page = GooglePage::Results;
-        self.search_count = self.search_count.wrapping_add(1);
-
+    pub fn record_history(&mut self) {
         if self.history_count < GOOGLE_HISTORY_MAX {
-            self.history[self.history_count] = self.active_query_buf;
+            self.history_pages[self.history_count] = self.page;
+            self.history_queries[self.history_count] = self.active_query_buf;
             self.history_lens[self.history_count] = self.active_query_len;
             self.history_pos = self.history_count;
             self.history_count += 1;
         } else {
             for i in 1..GOOGLE_HISTORY_MAX {
-                self.history[i - 1] = self.history[i];
+                self.history_pages[i - 1] = self.history_pages[i];
+                self.history_queries[i - 1] = self.history_queries[i];
                 self.history_lens[i - 1] = self.history_lens[i];
             }
-            self.history[GOOGLE_HISTORY_MAX - 1] = self.active_query_buf;
-            self.history_lens[GOOGLE_HISTORY_MAX - 1] = self.active_query_len;
-            self.history_pos = GOOGLE_HISTORY_MAX - 1;
+            let last = GOOGLE_HISTORY_MAX - 1;
+            self.history_pages[last] = self.page;
+            self.history_queries[last] = self.active_query_buf;
+            self.history_lens[last] = self.active_query_len;
+            self.history_pos = last;
         }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.page {
+            GooglePage::Home => "Google Chrome",
+            GooglePage::Results => "Google Search",
+            GooglePage::Reader(_) => "Web Page",
+            GooglePage::Gmail => "Gmail Inbox",
+            GooglePage::YouTube => "YouTube",
+            GooglePage::GitHub => "GitHub Repo",
+            GooglePage::Maps => "Google Maps",
+            GooglePage::History => "History",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GoogleBrowserState {
+    pub tabs: [ChromeTab; CHROME_MAX_TABS],
+    pub tab_count: usize,
+    pub cur_tab: usize,
+    pub focus: ChromeFocus,
+    pub url_select_all: bool,
+    pub search_count: u32,
+    pub account_popup: bool,
+    pub bookmarked_flash: bool,
+}
+
+impl GoogleBrowserState {
+    pub fn new() -> Self {
+        Self {
+            tabs: [ChromeTab::new(); CHROME_MAX_TABS],
+            tab_count: 1,
+            cur_tab: 0,
+            focus: ChromeFocus::SearchBox,
+            url_select_all: false,
+            search_count: 0,
+            account_popup: false,
+            bookmarked_flash: false,
+        }
+    }
+
+    pub fn tab(&self) -> &ChromeTab {
+        &self.tabs[self.cur_tab]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut ChromeTab {
+        &mut self.tabs[self.cur_tab]
+    }
+
+    pub fn new_tab(&mut self) {
+        if self.tab_count < CHROME_MAX_TABS {
+            self.tabs[self.tab_count] = ChromeTab::new();
+            self.cur_tab = self.tab_count;
+            self.tab_count += 1;
+            self.focus = ChromeFocus::SearchBox;
+            self.account_popup = false;
+        }
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if self.tab_count <= 1 || idx >= self.tab_count {
+            self.go_home();
+            return;
+        }
+        for i in idx..(self.tab_count - 1) {
+            self.tabs[i] = self.tabs[i + 1];
+        }
+        self.tab_count -= 1;
+        if self.cur_tab >= self.tab_count {
+            self.cur_tab = self.tab_count - 1;
+        }
+        self.account_popup = false;
+    }
+
+    pub fn switch_tab(&mut self, idx: usize) {
+        if idx < self.tab_count {
+            self.cur_tab = idx;
+            self.account_popup = false;
+        }
+    }
+
+    pub fn set_focus(&mut self, f: ChromeFocus) {
+        self.focus = f;
+        if f == ChromeFocus::UrlBar {
+            self.tab_mut().sync_url_from_site();
+            self.url_select_all = true;
+        } else {
+            self.url_select_all = false;
+        }
+    }
+
+    pub fn input_char(&mut self, ch: u8) {
+        if ch < 32 || ch > 126 {
+            return;
+        }
+        let focus = self.focus;
+        let replace = self.url_select_all;
+        self.url_select_all = false;
+        let t = self.tab_mut();
+        match focus {
+            ChromeFocus::UrlBar => {
+                if replace {
+                    t.url_len = 0;
+                }
+                if t.url_len < GOOGLE_QUERY_MAX {
+                    t.url_buf[t.url_len] = ch;
+                    t.url_len += 1;
+                }
+            }
+            ChromeFocus::SearchBox => {
+                if t.query_len < GOOGLE_QUERY_MAX {
+                    t.query_buf[t.query_len] = ch;
+                    t.query_len += 1;
+                }
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        let focus = self.focus;
+        let replace = self.url_select_all;
+        self.url_select_all = false;
+        let t = self.tab_mut();
+        match focus {
+            ChromeFocus::UrlBar => {
+                if replace {
+                    t.url_len = 0;
+                } else if t.url_len > 0 {
+                    t.url_len -= 1;
+                }
+            }
+            ChromeFocus::SearchBox => {
+                if t.query_len > 0 {
+                    t.query_len -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let focus = self.focus;
+        let t = self.tab_mut();
+        if focus == ChromeFocus::UrlBar {
+            t.url_len = 0;
+        } else {
+            t.query_len = 0;
+        }
+    }
+
+    pub fn open_site(&mut self, site: GooglePage) {
+        let t = self.tab_mut();
+        t.page = site;
+        t.sub_id = 0;
+        t.yt_playing = false;
+        t.sync_url_from_site();
+        t.record_history();
+        self.focus = ChromeFocus::SearchBox;
+        self.account_popup = false;
+    }
+
+    pub fn go_home(&mut self) {
+        self.open_site(GooglePage::Home);
+    }
+
+    pub fn execute_search(&mut self) {
+        if self.tab().query_len == 0 {
+            self.go_home();
+            return;
+        }
+        self.search_count = self.search_count.wrapping_add(1);
+        let t = self.tab_mut();
+        t.active_query_buf = t.query_buf;
+        t.active_query_len = t.query_len;
+        t.page = GooglePage::Results;
+        t.sync_url_from_site();
+        t.record_history();
+        self.focus = ChromeFocus::SearchBox;
+        self.account_popup = false;
     }
 
     pub fn set_and_search(&mut self, query: &[u8]) {
         let len = if query.len() > GOOGLE_QUERY_MAX { GOOGLE_QUERY_MAX } else { query.len() };
-        self.query_buf = [b' '; GOOGLE_QUERY_MAX];
+        let t = self.tab_mut();
+        t.query_buf = [b' '; GOOGLE_QUERY_MAX];
         for i in 0..len {
-            self.query_buf[i] = query[i];
+            t.query_buf[i] = query[i];
         }
-        self.query_len = len;
-        self.active_tab = 0;
+        t.query_len = len;
+        t.filter_tab = 0;
         self.execute_search();
     }
 
+    pub fn submit(&mut self) {
+        if self.focus == ChromeFocus::UrlBar {
+            let mut copy = [b' '; GOOGLE_QUERY_MAX];
+            let len = self.tab().url_len;
+            copy[..len].copy_from_slice(&self.tab().url_buf[..len]);
+            let url = &copy[..len];
+            if len == 0 || contains_ascii_ci(url, b"google.com") && !contains_ascii_ci(url, b"search?q=") && !contains_ascii_ci(url, b"maps") && !contains_ascii_ci(url, b"mail") && !contains_ascii_ci(url, b"images") {
+                self.go_home();
+            } else if contains_ascii_ci(url, b"gmail") || contains_ascii_ci(url, b"mail.google") {
+                self.open_site(GooglePage::Gmail);
+            } else if contains_ascii_ci(url, b"youtube") || contains_ascii_ci(url, b"youtu.be") {
+                self.open_site(GooglePage::YouTube);
+            } else if contains_ascii_ci(url, b"github") {
+                self.open_site(GooglePage::GitHub);
+            } else if contains_ascii_ci(url, b"maps") {
+                self.open_site(GooglePage::Maps);
+            } else if contains_ascii_ci(url, b"history") {
+                self.open_site(GooglePage::History);
+            } else if contains_ascii_ci(url, b"images.google") {
+                self.set_and_search(b"Micro-OS");
+                self.tab_mut().filter_tab = 1;
+            } else {
+                // Omnibox searches Google when user enters keywords or other domains
+                self.set_and_search(url);
+            }
+        } else {
+            if self.tab().query_len == 0 && self.tab().page == GooglePage::Home {
+                self.set_and_search(b"Micro-OS");
+            } else {
+                self.execute_search();
+            }
+        }
+    }
+
     pub fn go_back(&mut self) {
-        match self.page {
-            GooglePage::Reader(_) => {
-                self.page = GooglePage::Results;
-            }
-            GooglePage::Results => {
-                if self.history_pos > 0 {
-                    self.history_pos -= 1;
-                    let len = self.history_lens[self.history_pos];
-                    self.query_buf = self.history[self.history_pos];
-                    self.query_len = len;
-                    self.active_query_buf = self.history[self.history_pos];
-                    self.active_query_len = len;
-                } else {
-                    self.page = GooglePage::Home;
-                }
-            }
-            GooglePage::Home => {}
+        let t = self.tab_mut();
+        if t.history_pos > 0 {
+            t.history_pos -= 1;
+            let pos = t.history_pos;
+            t.page = t.history_pages[pos];
+            t.active_query_buf = t.history_queries[pos];
+            t.active_query_len = t.history_lens[pos];
+            t.query_buf = t.active_query_buf;
+            t.query_len = t.active_query_len;
+            t.sync_url_from_site();
         }
     }
 
     pub fn go_forward(&mut self) {
-        if self.page == GooglePage::Home && self.active_query_len > 0 {
-            self.page = GooglePage::Results;
-        } else if self.page == GooglePage::Results && self.history_pos + 1 < self.history_count {
-            self.history_pos += 1;
-            let len = self.history_lens[self.history_pos];
-            self.query_buf = self.history[self.history_pos];
-            self.query_len = len;
-            self.active_query_buf = self.history[self.history_pos];
-            self.active_query_len = len;
+        let t = self.tab_mut();
+        if t.history_pos + 1 < t.history_count {
+            t.history_pos += 1;
+            let pos = t.history_pos;
+            t.page = t.history_pages[pos];
+            t.active_query_buf = t.history_queries[pos];
+            t.active_query_len = t.history_lens[pos];
+            t.query_buf = t.active_query_buf;
+            t.query_len = t.active_query_len;
+            t.sync_url_from_site();
         }
     }
+}
+
+fn app_window_rect(sw: u32, sh: u32, active_app: u16) -> (u32, u32, u32, u32) {
+    let (ww, wh) = if active_app == '7' as u16 {
+        (if sw >= 960 { 780 } else { 640 }, if sh >= 680 { 540 } else { 450 })
+    } else {
+        (640, 450)
+    };
+    let wx = if sw > ww { (sw - ww) / 2 } else { 40 };
+    let wy = if sh > wh + 70 { (sh - 48 - wh) / 2 } else { 35 };
+    (wx, wy, ww, wh)
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1730,10 +1980,7 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState, google: &mut Google
     let x = state.mouse_x;
     let y = state.mouse_y;
 
-    let ww = 640;
-    let wh = 450;
-    let wx = if state.screen_width > ww { (state.screen_width - ww) / 2 } else { 40 };
-    let wy = if state.screen_height > wh + 70 { (state.screen_height - 48 - wh) / 2 } else { 35 };
+    let (wx, wy, ww, _wh) = app_window_rect(state.screen_width, state.screen_height, state.active_app);
 
     // Check Start Menu Items if Start Menu is open
     if state.start_menu_open {
@@ -1758,156 +2005,311 @@ fn click_at(state: &mut OsState, calc: &mut CalculatorState, google: &mut Google
         }
     }
 
-    // Check Google Chrome Browser Clicks if Google is open
+    // Check Google Chrome Multi-Tab Browser Clicks
     if state.active_app == '7' as u16 {
-        // Toolbar buttons (wy + 40 ..= wy + 66)
-        if y >= wy + 40 && y <= wy + 66 {
-            if x >= wx + 14 && x <= wx + 40 {
+        // 1. Tab Strip (wy + 4 ..= wy + 34)
+        if y >= wy + 4 && y <= wy + 34 {
+            for i in 0..google.tab_count {
+                let tx = wx + 10 + i as u32 * 136;
+                if x >= tx + 114 && x <= tx + 132 {
+                    google.close_tab(i);
+                    return true;
+                } else if x >= tx && x <= tx + 113 {
+                    google.switch_tab(i);
+                    return true;
+                }
+            }
+            let new_x = wx + 10 + google.tab_count as u32 * 136;
+            if google.tab_count < CHROME_MAX_TABS && x >= new_x && x <= new_x + 28 {
+                google.new_tab();
+                return true;
+            }
+        }
+
+        // 2. Navigation Toolbar & Omnibox (wy + 38 ..= wy + 68)
+        if y >= wy + 38 && y <= wy + 68 {
+            if x >= wx + 12 && x <= wx + 38 {
                 google.go_back();
                 return true;
-            } else if x >= wx + 44 && x <= wx + 70 {
+            } else if x >= wx + 42 && x <= wx + 68 {
                 google.go_forward();
                 return true;
-            } else if x >= wx + 74 && x <= wx + 100 {
+            } else if x >= wx + 72 && x <= wx + 98 {
+                // Reload current page
+                let cur_site = google.tab().page;
+                google.open_site(cur_site);
+                return true;
+            } else if x >= wx + 102 && x <= wx + 128 {
                 google.go_home();
                 return true;
-            } else if x >= wx + ww - 106 && x <= wx + ww - 14 {
+            } else if x >= wx + 134 && x <= wx + ww - 166 {
+                google.set_focus(ChromeFocus::UrlBar);
+                return true;
+            } else if x >= wx + ww - 162 && x <= wx + ww - 134 {
+                google.bookmarked_flash = !google.bookmarked_flash;
+                return true;
+            } else if x >= wx + ww - 130 && x <= wx + ww - 12 {
                 if !state.wifi_connected {
                     state.wifi_connected = true;
                     if state.wifi_hotspot_id == 0 {
                         state.wifi_hotspot_id = 1;
                     }
                 } else {
-                    state.active_app = '2' as u16;
+                    google.account_popup = !google.account_popup;
                 }
                 return true;
             }
         }
 
-        // Offline recovery buttons
+        // 3. Bookmarks Bar (wy + 72 ..= wy + 96)
+        if y >= wy + 72 && y <= wy + 96 {
+            for b in 0..7u32 {
+                let bx = wx + 12 + b * 88;
+                if x >= bx && x <= bx + 82 {
+                    match b {
+                        0 => google.go_home(),
+                        1 => google.open_site(GooglePage::Gmail),
+                        2 => google.open_site(GooglePage::YouTube),
+                        3 => google.open_site(GooglePage::GitHub),
+                        4 => {
+                            google.set_and_search(b"Micro-OS");
+                            google.tab_mut().filter_tab = 1;
+                        }
+                        5 => google.open_site(GooglePage::Maps),
+                        _ => google.open_site(GooglePage::History),
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // 4. Offline Dino Recovery
         if !state.wifi_connected {
-            if x >= wx + 210 && x <= wx + 430 && y >= wy + 275 && y <= wy + 313 {
+            let cx = wx + (ww - 460) / 2;
+            if x >= cx + 120 && x <= cx + 340 && y >= wy + 290 && y <= wy + 328 {
                 state.wifi_connected = true;
                 if state.wifi_hotspot_id == 0 {
                     state.wifi_hotspot_id = 1;
                 }
                 return true;
-            } else if x >= wx + 210 && x <= wx + 430 && y >= wy + 325 && y <= wy + 361 {
+            } else if x >= cx + 120 && x <= cx + 340 && y >= wy + 338 && y <= wy + 374 {
                 state.active_app = '2' as u16;
                 return true;
             }
         } else {
-            match google.page {
+            let page = google.tab().page;
+            match page {
                 GooglePage::Home => {
-                    // Clear search input [X]
-                    if x >= wx + 516 && x <= wx + 548 && y >= wy + 166 && y <= wy + 204 {
-                        google.clear();
-                        return true;
-                    }
-                    // [Google Search] button
-                    if x >= wx + 165 && x <= wx + 310 && y >= wy + 218 && y <= wy + 250 {
-                        if google.query_len == 0 {
+                    // Top-right Gmail / Images / Account
+                    if y >= wy + 106 && y <= wy + 134 {
+                        if x >= wx + ww - 180 && x <= wx + ww - 126 {
+                            google.open_site(GooglePage::Gmail);
+                            return true;
+                        } else if x >= wx + ww - 120 && x <= wx + ww - 60 {
                             google.set_and_search(b"Micro-OS");
-                        } else {
-                            google.execute_search();
+                            google.tab_mut().filter_tab = 1;
+                            return true;
+                        } else if x >= wx + ww - 54 && x <= wx + ww - 16 {
+                            google.account_popup = !google.account_popup;
+                            return true;
                         }
+                    }
+                    // Search Box focus & Clear [X]
+                    let sx = wx + (ww - 468) / 2;
+                    if x >= sx && x <= sx + 468 && y >= wy + 194 && y <= wy + 232 {
+                        if x >= sx + 434 && google.tab().query_len > 0 {
+                            google.tab_mut().query_len = 0;
+                        }
+                        google.set_focus(ChromeFocus::SearchBox);
                         return true;
                     }
-                    // [I'm Feeling Lucky] button
-                    if x >= wx + 325 && x <= wx + 485 && y >= wy + 218 && y <= wy + 250 {
-                        let lucky: [&[u8]; 6] = [
-                            b"Yeddula Vyshnavi",
-                            b"Weather Bengaluru",
-                            b"JAIN University",
-                            b"Micro-OS Rust",
-                            b"GitHub Micro-OS",
-                            b"25 * 4",
-                        ];
-                        let pick = lucky[(google.search_count as usize) % lucky.len()];
-                        google.set_and_search(pick);
-                        return true;
+                    // [Google Search] & [I'm Feeling Lucky]
+                    let mid = wx + ww / 2;
+                    if y >= wy + 244 && y <= wy + 276 {
+                        if x >= mid - 156 && x <= mid - 10 {
+                            if google.tab().query_len == 0 {
+                                google.set_and_search(b"Micro-OS");
+                            } else {
+                                google.execute_search();
+                            }
+                            return true;
+                        } else if x >= mid + 8 && x <= mid + 168 {
+                            let lucky: [&[u8]; 6] = [
+                                b"Yeddula Vyshnavi",
+                                b"Weather Bengaluru",
+                                b"JAIN University",
+                                b"Micro-OS Rust",
+                                b"GitHub Micro-OS",
+                                b"25 * 4",
+                            ];
+                            let pick = lucky[(google.search_count as usize) % lucky.len()];
+                            google.set_and_search(pick);
+                            return true;
+                        }
                     }
-                    // 6 Quick Bookmark Cards (2 rows x 3 cols)
-                    let bookmarks: [[&[u8]; 3]; 2] = [
-                        [b"JAIN University", b"Yeddula Vyshnavi", b"Weather Bengaluru"],
-                        [b"Micro-OS Rust", b"GitHub Micro-OS", b"Hugging Face ISO"],
-                    ];
-                    for r in 0..2 {
-                        let by = wy + 292 + r as u32 * 54;
-                        for c in 0..3 {
-                            let bx = wx + 44 + c as u32 * 189;
-                            if x >= bx && x <= bx + 174 && y >= by && y <= by + 44 {
-                                google.set_and_search(bookmarks[r][c]);
+                    // 8 Quick Dial Shortcuts (2 rows x 4 cols)
+                    let gx = wx + (ww - 612) / 2;
+                    for r in 0..2u32 {
+                        let by = wy + 306 + r * 60;
+                        for c in 0..4u32 {
+                            let bx = gx + c * 156;
+                            if x >= bx && x <= bx + 144 && y >= by && y <= by + 48 {
+                                match (r, c) {
+                                    (0, 0) => google.set_and_search(b"JAIN University"),
+                                    (0, 1) => google.open_site(GooglePage::Gmail),
+                                    (0, 2) => google.open_site(GooglePage::YouTube),
+                                    (0, 3) => google.open_site(GooglePage::GitHub),
+                                    (1, 0) => google.set_and_search(b"Weather Bengaluru"),
+                                    (1, 1) => google.open_site(GooglePage::Maps),
+                                    (1, 2) => google.set_and_search(b"Micro-OS Rust"),
+                                    _ => google.set_and_search(b"Yeddula Vyshnavi"),
+                                }
                                 return true;
                             }
                         }
                     }
                 }
                 GooglePage::Results => {
-                    // Mini Google Logo -> Home
-                    if x >= wx + 20 && x <= wx + 76 && y >= wy + 84 && y <= wy + 114 {
-                        google.go_home();
-                        return true;
-                    }
-                    // Clear [X] inside results search bar
-                    if x >= wx + 476 && x <= wx + 502 && y >= wy + 84 && y <= wy + 114 {
-                        google.clear();
-                        return true;
-                    }
-                    // [Go] search button
-                    if x >= wx + 508 && x <= wx + 580 && y >= wy + 84 && y <= wy + 114 {
-                        google.execute_search();
-                        return true;
-                    }
-                    // Filter Tabs (All, Images, News, Academic)
-                    if y >= wy + 118 && y <= wy + 142 {
-                        if x >= wx + 24 && x <= wx + 84 {
-                            google.active_tab = 0;
+                    if y >= wy + 108 && y <= wy + 138 {
+                        if x >= wx + 18 && x <= wx + 74 {
+                            google.go_home();
                             return true;
-                        } else if x >= wx + 92 && x <= wx + 172 {
-                            google.active_tab = 1;
+                        } else if x >= wx + 82 && x <= wx + ww - 104 {
+                            if x >= wx + ww - 134 && google.tab().query_len > 0 {
+                                google.tab_mut().query_len = 0;
+                            }
+                            google.set_focus(ChromeFocus::SearchBox);
                             return true;
-                        } else if x >= wx + 180 && x <= wx + 250 {
-                            google.active_tab = 2;
-                            return true;
-                        } else if x >= wx + 258 && x <= wx + 358 {
-                            google.active_tab = 3;
+                        } else if x >= wx + ww - 98 && x <= wx + ww - 20 {
+                            google.execute_search();
                             return true;
                         }
                     }
-                    if google.active_tab == 1 {
-                        // Images Grid (2 rows x 3 cols)
-                        for r in 0..2 {
-                            let iy = wy + 154 + r as u32 * 124;
-                            for c in 0..3 {
-                                let ix = wx + 24 + c as u32 * 198;
-                                if x >= ix && x <= ix + 186 && y >= iy && y <= iy + 112 {
-                                    google.page = GooglePage::Reader(c as u8);
+                    // Filter Tabs (All, Images, News, Academic)
+                    if y >= wy + 144 && y <= wy + 168 {
+                        if x >= wx + 24 && x <= wx + 84 {
+                            google.tab_mut().filter_tab = 0;
+                            return true;
+                        } else if x >= wx + 92 && x <= wx + 172 {
+                            google.tab_mut().filter_tab = 1;
+                            return true;
+                        } else if x >= wx + 180 && x <= wx + 250 {
+                            google.tab_mut().filter_tab = 2;
+                            return true;
+                        } else if x >= wx + 258 && x <= wx + 358 {
+                            google.tab_mut().filter_tab = 3;
+                            return true;
+                        }
+                    }
+                    if google.tab().filter_tab == 1 {
+                        let card_w = (ww - 72) / 3;
+                        for r in 0..2u32 {
+                            let iy = wy + 178 + r * 128;
+                            for c in 0..3u32 {
+                                let ix = wx + 24 + c * (card_w + 12);
+                                if x >= ix && x <= ix + card_w && y >= iy && y <= iy + 114 {
+                                    google.open_site(GooglePage::Reader(c as u8));
                                     return true;
                                 }
                             }
                         }
                     } else {
-                        // 3 Search Result Cards
-                        for idx in 0..3 {
-                            let cy = wy + 212 + idx as u32 * 68;
-                            if x >= wx + 24 && x <= wx + 616 && y >= cy && y <= cy + 62 {
-                                google.page = GooglePage::Reader(idx as u8);
+                        for idx in 0..3u32 {
+                            let cy = wy + 242 + idx * 66;
+                            if x >= wx + 24 && x <= wx + ww - 24 && y >= cy && y <= cy + 60 {
+                                google.open_site(GooglePage::Reader(idx as u8));
                                 return true;
                             }
                         }
                     }
                 }
                 GooglePage::Reader(_) => {
-                    // [< Back to Results]
-                    if x >= wx + 22 && x <= wx + 222 && y >= wy + 84 && y <= wy + 110 {
-                        google.page = GooglePage::Results;
+                    if y >= wy + 110 && y <= wy + 136 {
+                        if x >= wx + 22 && x <= wx + 210 {
+                            google.open_site(GooglePage::Results);
+                            return true;
+                        } else if x >= wx + 224 && x <= wx + 364 {
+                            google.go_home();
+                            return true;
+                        }
+                    }
+                }
+                GooglePage::Gmail => {
+                    for r in 0..4u32 {
+                        let ey = wy + 150 + r * 36;
+                        if x >= wx + 22 && x <= wx + ww - 22 && y >= ey && y <= ey + 32 {
+                            google.tab_mut().sub_id = r as u8;
+                            return true;
+                        }
+                    }
+                }
+                GooglePage::YouTube => {
+                    if x >= wx + 32 && x <= wx + 184 && y >= wy + 276 && y <= wy + 306 {
+                        let p = !google.tab().yt_playing;
+                        google.tab_mut().yt_playing = p;
                         return true;
                     }
-                    // [Google Home]
-                    if x >= wx + 234 && x <= wx + 374 && y >= wy + 84 && y <= wy + 110 {
-                        google.go_home();
-                        return true;
+                    let qw = (ww - 56) / 2;
+                    for i in 0..4u32 {
+                        let r = i / 2;
+                        let c = i % 2;
+                        let qx = wx + 22 + c * (qw + 12);
+                        let qy = wy + 332 + r * 56;
+                        if x >= qx && x <= qx + qw && y >= qy && y <= qy + 48 {
+                            let t = google.tab_mut();
+                            t.sub_id = i as u8;
+                            t.yt_playing = true;
+                            return true;
+                        }
+                    }
+                }
+                GooglePage::GitHub => {
+                    for r in 0..4u32 {
+                        let fy = wy + 168 + r * 34;
+                        if x >= wx + 22 && x <= wx + ww - 22 && y >= fy && y <= fy + 30 {
+                            google.tab_mut().sub_id = r as u8;
+                            return true;
+                        }
+                    }
+                }
+                GooglePage::Maps => {
+                    if y >= wy + 112 && y <= wy + 138 {
+                        for i in 0..3u32 {
+                            let px = wx + 22 + i * 165;
+                            if x >= px && x <= px + 156 {
+                                google.tab_mut().sub_id = i as u8;
+                                return true;
+                            }
+                        }
+                        if x >= wx + ww - 90 && x <= wx + ww - 58 {
+                            let z = google.tab().map_zoom;
+                            if z < 3 { google.tab_mut().map_zoom = z + 1; }
+                            return true;
+                        } else if x >= wx + ww - 54 && x <= wx + ww - 22 {
+                            let z = google.tab().map_zoom;
+                            if z > 1 { google.tab_mut().map_zoom = z - 1; }
+                            return true;
+                        }
+                    }
+                }
+                GooglePage::History => {
+                    let count = google.tab().history_count;
+                    for r in 0..count {
+                        let hy = wy + 160 + r as u32 * 40;
+                        if x >= wx + 22 && x <= wx + ww - 22 && y >= hy && y <= hy + 34 {
+                            let target_page = google.tab().history_pages[r];
+                            let target_q = google.tab().history_queries[r];
+                            let target_l = google.tab().history_lens[r];
+                            let t = google.tab_mut();
+                            t.page = target_page;
+                            t.active_query_buf = target_q;
+                            t.active_query_len = target_l;
+                            t.query_buf = target_q;
+                            t.query_len = target_l;
+                            t.history_pos = r;
+                            t.sync_url_from_site();
+                            return true;
+                        }
                     }
                 }
             }
@@ -2074,6 +2476,255 @@ fn draw_google_wordmark(disp: &Display, x: u32, y: u32, large: bool) {
     }
 }
 
+fn render_chrome_gmail(disp: &Display, tab: &ChromeTab, wx: u32, wy: u32, ww: u32, wh: u32) {
+    disp.fill(wx + 12, wy + 104, ww - 24, 34, 0x00FFFFFF);
+    disp.fill(wx + 18, wy + 111, 24, 20, 0x00EA4335);
+    draw_text(disp, wx + 26, wy + 113, "M", 0x00FFFFFF);
+    draw_text(disp, wx + 50, wy + 113, "Gmail - Inbox (4)", 0x000F172A);
+    draw_text(disp, wx + ww - 295, wy + 113, "vyshnavi294@jainuniversity.ac.in", 0x00475569);
+
+    let senders = ["JAIN FET OS Lab", "GitHub Actions", "Hugging Face Hub", "VyshOS Kernel"];
+    let subjects = [
+        "25PCCS201 Assessment & Practical Submission Approved",
+        "[YVyshnavi/Micro-OS] Push verified on branch main",
+        "vyshnavi511/Micro-OS bootable ISO (4.55 MB) live",
+        "Hardware Wi-Fi 6 & UEFI RTC Telemetry Active",
+    ];
+    let bodies: [[&str; 4]; 4] = [
+        [
+            "From: School of CSE, JAIN (Deemed-to-be University), FET",
+            "Dear Yeddula Vyshnavi (USN: 25BTRCL294, Section E),",
+            "Your 25PCCS201 Operating Systems project (Micro-OS) & Workload",
+            "Scheduler reports (CA-3, CA-4, CA-5) are verified on file.",
+        ],
+        [
+            "From: notifications@github.com",
+            "Repository: https://github.com/YVyshnavi/Micro-OS (main)",
+            "Cargo build --target x86_64-unknown-uefi passed cleanly.",
+            "Bootable Micro-OS.iso and src/main.rs updated successfully.",
+        ],
+        [
+            "From: noreply@huggingface.co",
+            "Model Repository: https://huggingface.co/vyshnavi511/Micro-OS",
+            "Your 4.55 MB UEFI El Torito ISO and documentation files",
+            "are published and ready for VirtualBox / QEMU / Rufus.",
+        ],
+        [
+            "From: VyshOS Microkernel Telemetry",
+            "Platform: x86_64 bare-metal #![no_std] Rust UEFI OS",
+            "Active Wi-Fi: Intel AX203 | Graphics: Linear 32bpp GOP",
+            "Tip: Use Google Chrome tabs or Terminal [T] anytime!",
+        ],
+    ];
+
+    for r in 0..4usize {
+        let ey = wy + 150 + r as u32 * 36;
+        let sel = tab.sub_id as usize == r;
+        let bg = if sel { 0x00EFF6FF } else { 0x00FFFFFF };
+        let bd = if sel { 0x003B82F6 } else { 0x00CBD5E1 };
+        disp.round_card(wx + 22, ey, ww - 44, 32, bg, bd);
+        draw_text(disp, wx + 32, ey + 8, senders[r], 0x000F172A);
+        draw_text(disp, wx + 188, ey + 8, subjects[r], 0x001D4ED8);
+    }
+
+    let sel = (tab.sub_id as usize) % 4;
+    let body_y = wy + 302;
+    let body_h = if wy + wh - 28 > body_y { wy + wh - 28 - body_y } else { 110 };
+    disp.round_card(wx + 22, body_y, ww - 44, body_h, 0x00FFFFFF, 0x0094A3B8);
+    draw_text(disp, wx + 34, body_y + 12, subjects[sel], 0x000F172A);
+    disp.fill(wx + 34, body_y + 34, ww - 68, 1, 0x00CBD5E1);
+    for l in 0..4 {
+        draw_text(disp, wx + 34, body_y + 46 + l as u32 * 24, bodies[sel][l], 0x00334155);
+    }
+}
+
+fn render_chrome_youtube(disp: &Display, tab: &ChromeTab, wx: u32, wy: u32, ww: u32) {
+    disp.fill(wx + 12, wy + 104, ww - 24, 34, 0x00FFFFFF);
+    disp.round_card(wx + 20, wy + 109, 34, 24, 0x00DC2626, 0x00991B1B);
+    draw_text(disp, wx + 33, wy + 114, ">", 0x00FFFFFF);
+    draw_text(disp, wx + 62, wy + 114, "YouTube - Micro-OS Channel", 0x000F172A);
+
+    let vids = [
+        ("Micro-OS Booting on VirtualBox UEFI (Live Demo)", "Vyshnavi OS Lab | 12K views"),
+        ("Writing a Bare-Metal Kernel in Rust (#![no_std])", "Systems Dev | 45K views"),
+        ("Workload-Aware CPU Scheduling: SJF vs FCFS", "JAIN FET 25PCCS201 | 8.4K views"),
+        ("How DNS 8.8.8.8 & 802.11 Wi-Fi Stacks Work", "Network Lab | 19K views"),
+    ];
+    let sel = (tab.sub_id as usize) % 4;
+
+    // Video Player Box (wy + 144 .. wy + 314)
+    disp.round_card(wx + 22, wy + 144, ww - 44, 170, 0x000F172A, 0x00334155);
+    if tab.yt_playing {
+        disp.fill(wx + 42, wy + 160, ww - 84, 96, 0x001E293B);
+        draw_text_large(disp, wx + 60, wy + 184, "PLAYING VIDEO...", 0x0034D399);
+        draw_text(disp, wx + 60, wy + 226, vids[sel].0, 0x00FFFFFF);
+    } else {
+        disp.fill(wx + 42, wy + 160, ww - 84, 96, 0x00111827);
+        draw_text_large(disp, wx + 60, wy + 184, "READY TO WATCH", 0x00FACC15);
+        draw_text(disp, wx + 60, wy + 226, vids[sel].0, 0x00CBD5E1);
+    }
+
+    // Play/Pause Button & Progress Bar
+    let btn_col = if tab.yt_playing { 0x00EF4444 } else { 0x0016A34A };
+    disp.round_card(wx + 32, wy + 276, 152, 28, btn_col, 0x00FFFFFF);
+    draw_text(disp, wx + 48, wy + 282, if tab.yt_playing { "|| Pause Video" } else { "> Play Video" }, 0x00FFFFFF);
+
+    disp.fill(wx + 200, wy + 287, ww - 240, 6, 0x00334155);
+    disp.fill(wx + 200, wy + 287, if tab.yt_playing { (ww - 240) * 2 / 3 } else { 60 }, 6, 0x00EF4444);
+
+    // 4 Queue Cards (2x2 grid)
+    let qw = (ww - 56) / 2;
+    for i in 0..4usize {
+        let r = i / 2;
+        let c = i % 2;
+        let qx = wx + 22 + c as u32 * (qw + 12);
+        let qy = wy + 332 + r as u32 * 56;
+        let bg = if sel == i { 0x00EFF6FF } else { 0x00FFFFFF };
+        let bd = if sel == i { 0x00DC2626 } else { 0x00CBD5E1 };
+        disp.round_card(qx, qy, qw, 48, bg, bd);
+        disp.fill(qx, qy, 6, 48, 0x00DC2626);
+        let max_t = ((qw - 22) / 8) as usize;
+        let tlen = if vids[i].0.len() > max_t { max_t } else { vids[i].0.len() };
+        draw_text(disp, qx + 12, qy + 8, &vids[i].0[..tlen], 0x000F172A);
+        draw_text(disp, qx + 12, qy + 26, vids[i].1, 0x0064748B);
+    }
+}
+
+fn render_chrome_github(disp: &Display, tab: &ChromeTab, wx: u32, wy: u32, ww: u32, wh: u32) {
+    disp.round_card(wx + 22, wy + 108, ww - 44, 48, 0x000F172A, 0x00334155);
+    draw_text(disp, wx + 34, wy + 116, "YVyshnavi / Micro-OS  [Public | MIT | Rust UEFI]", 0x0038BDF8);
+    draw_text(disp, wx + 34, wy + 134, "github.com/YVyshnavi/Micro-OS   |  Branch: main", 0x0034D399);
+
+    let files = [
+        ("src/main.rs", "Bare-metal UEFI kernel + Google Chrome & OS apps"),
+        ("build_iso.py", "UEFI El Torito + FAT16 hybrid Micro-OS.iso builder"),
+        ("Micro-OS.iso", "4.55 MB Bootable ISO (VirtualBox / QEMU / Rufus)"),
+        ("README.md", "Academic docs, CA-3/CA-4/CA-5 reports & run guide"),
+    ];
+    let details: [[&str; 4]; 4] = [
+        [
+            "File: src/main.rs (Rust #![no_std], target x86_64-unknown-uefi)",
+            "Implements UEFI GOP 1080p framebuffer, 8x16 font, PS/2 mouse,",
+            "Chrome browser, Terminal (vysh-sh), Calculator, Wi-Fi & Research.",
+            "Status: Compiled with zero warnings into BOOTX64.EFI.",
+        ],
+        [
+            "File: build_iso.py (Automated UEFI Hybrid ISO Builder)",
+            "Constructs a strict 8092-cluster FAT16 EFI partition (efi.img)",
+            "and bundles /EFI/BOOT/BOOTX64.EFI using xorriso El Torito.",
+            "Compatible with Oracle VirtualBox, VMware, QEMU, and USB drives.",
+        ],
+        [
+            "Artifact: Micro-OS.iso (4.55 MB) + ISO/Micro-OS.iso",
+            "Verified booting straight to desktop in Oracle VirtualBox.",
+            "Also mirrored live on Hugging Face: vyshnavi511/Micro-OS.",
+            "SHA-synced with latest Google Chrome browser update.",
+        ],
+        [
+            "Author: Yeddula Vyshnavi | USN: 25BTRCL294 (Section E)",
+            "Institution: JAIN (Deemed-to-be University), FET Campus",
+            "Course: 25PCCS201 - Operating Systems",
+            "Includes Linux Lab, Investigation, Design & Research PDFs.",
+        ],
+    ];
+
+    for r in 0..4usize {
+        let fy = wy + 168 + r as u32 * 34;
+        let sel = (tab.sub_id as usize) % 4 == r;
+        let bg = if sel { 0x00EFF6FF } else { 0x00FFFFFF };
+        let bd = if sel { 0x003B82F6 } else { 0x00CBD5E1 };
+        disp.round_card(wx + 22, fy, ww - 44, 30, bg, bd);
+        draw_text(disp, wx + 34, fy + 8, files[r].0, 0x001D4ED8);
+        draw_text(disp, wx + 180, fy + 8, files[r].1, 0x00475569);
+    }
+
+    let sel = (tab.sub_id as usize) % 4;
+    let py = wy + 312;
+    let ph = if wy + wh - 28 > py { wy + wh - 28 - py } else { 100 };
+    disp.round_card(wx + 22, py, ww - 44, ph, 0x00FFFFFF, 0x0094A3B8);
+    draw_text(disp, wx + 34, py + 10, "Repository File Inspector:", 0x000F172A);
+    for l in 0..4 {
+        draw_text(disp, wx + 34, py + 34 + l as u32 * 22, details[sel][l], 0x00334155);
+    }
+}
+
+fn render_chrome_maps(disp: &Display, tab: &ChromeTab, wx: u32, wy: u32, ww: u32, wh: u32) {
+    let places = ["[1] JAIN FET", "[2] Bengaluru", "[3] Tech Park"];
+    for i in 0..3usize {
+        let sel = (tab.sub_id as usize) % 3 == i;
+        let bg = if sel { 0x001A73E8 } else { 0x00FFFFFF };
+        let fg = if sel { 0x00FFFFFF } else { 0x000F172A };
+        disp.round_card(wx + 22 + i as u32 * 165, wy + 112, 156, 26, bg, 0x0094A3B8);
+        draw_text(disp, wx + 34 + i as u32 * 165, wy + 118, places[i], fg);
+    }
+    disp.round_card(wx + ww - 90, wy + 112, 32, 26, 0x00FFFFFF, 0x0094A3B8);
+    draw_text(disp, wx + ww - 78, wy + 118, "+", 0x000F172A);
+    disp.round_card(wx + ww - 54, wy + 112, 32, 26, 0x00FFFFFF, 0x0094A3B8);
+    draw_text(disp, wx + ww - 42, wy + 118, "-", 0x000F172A);
+
+    // Map Canvas
+    let mh = if wy + wh - 30 > wy + 148 { wy + wh - 30 - (wy + 148) } else { 260 };
+    disp.round_card(wx + 22, wy + 148, ww - 44, mh, 0x00DCFCE7, 0x0094A3B8);
+    // Roads & River Grid scaled by zoom
+    let step = (tab.map_zoom as u32) * 32;
+    for k in 1..6u32 {
+        let rx = wx + 22 + k * step;
+        if rx < wx + ww - 30 {
+            disp.fill(rx, wy + 149, 4, mh - 2, 0x00F8FAFC);
+        }
+        let ry = wy + 148 + k * 42;
+        if ry < wy + 148 + mh - 10 {
+            disp.fill(wx + 23, ry, ww - 46, 4, 0x00FDE68A);
+        }
+    }
+    // Pin Markers
+    let pin_pos = [(140u32, 140u32), (320, 80), (460, 170)];
+    let sel = (tab.sub_id as usize) % 3;
+    for i in 0..3usize {
+        let px = wx + 22 + pin_pos[i].0;
+        let py = wy + 148 + pin_pos[i].1;
+        let col = if sel == i { 0x00DC2626 } else { 0x002563EB };
+        disp.round_card(px, py, 16, 16, col, 0x00FFFFFF);
+        draw_text(disp, px + 22, py, places[i], 0x000F172A);
+    }
+    let info = match sel {
+        0 => "Pin: JAIN (Deemed-to-be University) FET Global Campus, Kanakapura Rd",
+        1 => "Pin: Bengaluru City Center (12.9716 N, 77.5946 E) - 24 C Partly Cloudy",
+        _ => "Pin: Bengaluru IT Corridor & Electronic City Expressway",
+    };
+    disp.fill(wx + 26, wy + 148 + mh - 32, ww - 52, 26, 0x00FFFFFF);
+    draw_text(disp, wx + 36, wy + 148 + mh - 26, info, 0x000F172A);
+}
+
+fn render_chrome_history(disp: &Display, tab: &ChromeTab, wx: u32, wy: u32, ww: u32) {
+    disp.fill(wx + 12, wy + 104, ww - 24, 34, 0x00FFFFFF);
+    draw_text(disp, wx + 24, wy + 114, "Chrome Browsing History (Click any entry to revisit):", 0x000F172A);
+
+    for r in 0..tab.history_count {
+        let hy = wy + 160 + r as u32 * 40;
+        let sel = tab.history_pos == r;
+        let bg = if sel { 0x00EFF6FF } else { 0x00FFFFFF };
+        let bd = if sel { 0x003B82F6 } else { 0x00CBD5E1 };
+        disp.round_card(wx + 22, hy, ww - 44, 34, bg, bd);
+        let label = match tab.history_pages[r] {
+            GooglePage::Home => "https://www.google.com  (Google Chrome Home)",
+            GooglePage::Gmail => "https://mail.google.com  (Gmail Inbox)",
+            GooglePage::YouTube => "https://www.youtube.com  (YouTube Channel)",
+            GooglePage::GitHub => "https://github.com/YVyshnavi/Micro-OS",
+            GooglePage::Maps => "https://maps.google.com  (Bengaluru & JAIN FET)",
+            GooglePage::History => "chrome://history",
+            GooglePage::Results | GooglePage::Reader(_) => "https://www.google.com/search?q=",
+        };
+        draw_text(disp, wx + 34, hy + 10, label, 0x001D4ED8);
+        if matches!(tab.history_pages[r], GooglePage::Results | GooglePage::Reader(_)) {
+            let ql = if tab.history_lens[r] > 28 { 28 } else { tab.history_lens[r] };
+            if let Ok(q) = core::str::from_utf8(&tab.history_queries[r][..ql]) {
+                draw_text(disp, wx + 292, hy + 10, q, 0x000F172A);
+            }
+        }
+    }
+}
+
 fn render_google_app(
     disp: &Display,
     state: &OsState,
@@ -2083,285 +2734,309 @@ fn render_google_app(
     ww: u32,
     wh: u32,
 ) {
-    // Chrome Tab Strip Titlebar Text
-    disp.round_card(wx + 12, wy + 5, 195, 28, 0x000F172A, 0x0038BDF8);
-    draw_google_wordmark(disp, wx + 22, wy + 12, false);
-    draw_text(disp, wx + 74, wy + 12, "- Search", 0x00E2E8F0);
-    draw_text(disp, wx + 220, wy + 12, "[Esc] Close", 0x0094A3B8);
+    let tab = google.tab();
 
-    // Browser Navigation Toolbar & URL Omnibox (wy + 36 .. wy + 72)
-    disp.fill(wx + 2, wy + 34, ww - 4, 38, 0x001E293B);
-    disp.fill(wx + 2, wy + 71, ww - 4, 1, 0x00334155);
+    // 1. Multi-Tab Chrome Strip (wy + 4 .. wy + 34)
+    for i in 0..google.tab_count {
+        let tx = wx + 10 + i as u32 * 136;
+        let active = i == google.cur_tab;
+        let bg = if active { 0x000F172A } else { 0x00334155 };
+        let bd = if active { 0x0038BDF8 } else { 0x00475569 };
+        disp.round_card(tx, wy + 5, 132, 28, bg, bd);
+        let t_str = google.tabs[i].title();
+        let tlen = if t_str.len() > 13 { 13 } else { t_str.len() };
+        draw_text(disp, tx + 8, wy + 12, &t_str[..tlen], if active { 0x00FFFFFF } else { 0x00CBD5E1 });
+        draw_text(disp, tx + 118, wy + 12, "x", 0x0094A3B8);
+    }
+    if google.tab_count < CHROME_MAX_TABS {
+        let new_x = wx + 10 + google.tab_count as u32 * 136;
+        disp.round_card(new_x, wy + 6, 26, 26, 0x00334155, 0x0064748B);
+        draw_text(disp, new_x + 9, wy + 11, "+", 0x00FFFFFF);
+    }
 
-    disp.round_card(wx + 14, wy + 40, 26, 26, 0x000F172A, 0x00475569);
-    draw_text(disp, wx + 23, wy + 46, "<", 0x00E2E8F0);
+    // 2. Navigation Toolbar & Editable URL Omnibox (wy + 34 .. wy + 70)
+    disp.fill(wx + 2, wy + 34, ww - 4, 36, 0x001E293B);
+    disp.round_card(wx + 12, wy + 38, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 21, wy + 44, "<", if tab.history_pos > 0 { 0x00FFFFFF } else { 0x0064748B });
+    disp.round_card(wx + 42, wy + 38, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 51, wy + 44, ">", if tab.history_pos + 1 < tab.history_count { 0x00FFFFFF } else { 0x0064748B });
+    disp.round_card(wx + 72, wy + 38, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 81, wy + 44, "R", 0x0034D399);
+    disp.round_card(wx + 102, wy + 38, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + 111, wy + 44, "H", 0x0038BDF8);
 
-    disp.round_card(wx + 44, wy + 40, 26, 26, 0x000F172A, 0x00475569);
-    draw_text(disp, wx + 53, wy + 46, ">", 0x00E2E8F0);
-
-    disp.round_card(wx + 74, wy + 40, 26, 26, 0x000F172A, 0x00475569);
-    draw_text(disp, wx + 83, wy + 46, "H", 0x0038BDF8);
-
-    // URL Omnibox
-    disp.round_card(wx + 108, wy + 40, ww - 222, 26, 0x000F172A, 0x003B82F6);
+    // Editable Address Bar (Omnibox)
+    let url_border = if google.focus == ChromeFocus::UrlBar { 0x00FACC15 } else { 0x003B82F6 };
+    let url_w = ww - 300;
+    disp.round_card(wx + 134, wy + 38, url_w, 26, 0x000F172A, url_border);
     if !state.wifi_connected {
-        draw_text(disp, wx + 118, wy + 46, "chrome://dino - Offline", 0x00F87171);
+        draw_text(disp, wx + 144, wy + 44, "chrome://dino (Offline)", 0x00F87171);
     } else {
-        match google.page {
-            GooglePage::Home => {
-                draw_text(disp, wx + 118, wy + 46, "https://www.google.com", 0x0034D399);
-            }
-            GooglePage::Results => {
-                draw_text(disp, wx + 118, wy + 46, "https://www.google.com/search?q=", 0x0034D399);
-                let show_len = if google.active_query_len > 19 { 19 } else { google.active_query_len };
-                if let Ok(q) = core::str::from_utf8(&google.active_query_buf[..show_len]) {
-                    draw_text(disp, wx + 374, wy + 46, q, 0x00FFFFFF);
-                }
-            }
-            GooglePage::Reader(idx) => {
-                let active_q = &google.active_query_buf[..google.active_query_len];
-                let cat = classify_google_query(active_q);
-                let entries = get_google_entries(cat);
-                let e = entries[(idx as usize) % 3];
-                let max_c = 48;
-                let ulen = if e.url.len() > max_c { max_c } else { e.url.len() };
-                draw_text(disp, wx + 118, wy + 46, &e.url[..ulen], 0x0038BDF8);
+        let max_c = ((url_w - 20) / 8) as usize;
+        let show_len = if tab.url_len > max_c { max_c } else { tab.url_len };
+        if google.focus == ChromeFocus::UrlBar && google.url_select_all && show_len > 0 {
+            disp.fill(wx + 142, wy + 42, show_len as u32 * 8 + 4, 18, 0x001D4ED8);
+        }
+        if let Ok(u) = core::str::from_utf8(&tab.url_buf[..show_len]) {
+            draw_text(disp, wx + 144, wy + 44, u, if google.focus == ChromeFocus::UrlBar { 0x00FFFFFF } else { 0x0034D399 });
+        }
+        if google.focus == ChromeFocus::UrlBar {
+            let ux = wx + 144 + show_len as u32 * 8;
+            if ux < wx + 134 + url_w - 6 {
+                disp.fill(ux, wy + 42, 2, 16, 0x00FACC15);
             }
         }
     }
 
-    // Online / Offline Status Pill
+    // Bookmark Star [*]
+    disp.round_card(wx + ww - 162, wy + 38, 26, 26, 0x000F172A, 0x00475569);
+    draw_text(disp, wx + ww - 153, wy + 44, "*", if google.bookmarked_flash { 0x00FACC15 } else { 0x0094A3B8 });
+
+    // Online / Profile Pill
     if state.wifi_connected {
-        disp.round_card(wx + ww - 106, wy + 40, 92, 26, 0x00134E4A, 0x002DD4BF);
-        draw_text(disp, wx + ww - 96, wy + 46, "* ONLINE", 0x0034D399);
+        disp.round_card(wx + ww - 130, wy + 38, 116, 26, 0x00134E4A, 0x002DD4BF);
+        draw_text(disp, wx + ww - 122, wy + 44, "* ONLINE [YV]", 0x0034D399);
     } else {
-        disp.round_card(wx + ww - 106, wy + 40, 92, 26, 0x00450A0A, 0x00EF4444);
-        draw_text(disp, wx + ww - 98, wy + 46, "! OFFLINE", 0x00FCA5A5);
+        disp.round_card(wx + ww - 130, wy + 38, 116, 26, 0x00450A0A, 0x00EF4444);
+        draw_text(disp, wx + ww - 122, wy + 44, "! OFFLINE", 0x00FCA5A5);
     }
 
-    // Browser Viewport (Light Google Canvas inside Chrome Window)
-    disp.fill(wx + 6, wy + 72, ww - 12, wh - 96, 0x00F8FAFC);
+    // 3. Chrome Bookmarks Bar (wy + 70 .. wy + 98)
+    disp.fill(wx + 2, wy + 70, ww - 4, 28, 0x000F172A);
+    disp.fill(wx + 2, wy + 97, ww - 4, 1, 0x00334155);
+    let bm_labels = ["Google", "Gmail", "YouTube", "GitHub", "Images", "Maps", "History"];
+    let bm_cols = [0x004285F4, 0x00EA4335, 0x00EF4444, 0x0038BDF8, 0x00FBBC05, 0x0034A853, 0x00A78BFA];
+    for b in 0..7u32 {
+        let bx = wx + 12 + b * 88;
+        disp.round_card(bx, wy + 73, 82, 21, 0x001E293B, 0x00334155);
+        disp.fill(bx + 5, wy + 79, 5, 9, bm_cols[b as usize]);
+        draw_text(disp, bx + 14, wy + 76, bm_labels[b as usize], 0x00E2E8F0);
+    }
+
+    // 4. Main Viewport (Light Browser Canvas)
+    disp.fill(wx + 6, wy + 98, ww - 12, wh - 122, 0x00F8FAFC);
 
     if !state.wifi_connected {
-        // Offline Dino Page
-        disp.round_card(wx + 90, wy + 100, 460, 285, 0x00FFFFFF, 0x00CBD5E1);
-        // Pixel Dino badge
-        disp.fill(wx + 296, wy + 118, 48, 40, 0x00334155);
-        disp.fill(wx + 318, wy + 124, 6, 6, 0x00FFFFFF);
-        disp.fill(wx + 288, wy + 144, 16, 14, 0x00334155);
-        draw_text_large(disp, wx + 228, wy + 172, "No internet", 0x000F172A);
-        draw_text(disp, wx + 132, wy + 216, "Your Wi-Fi radio is disconnected in Micro-OS.", 0x00475569);
-        draw_text(disp, wx + 140, wy + 238, "Connect to Wi-Fi to browse Google Search.", 0x0064748B);
-
-        disp.round_card(wx + 210, wy + 275, 220, 38, 0x001A73E8, 0x001557B0);
-        draw_text(disp, wx + 252, wy + 287, "Connect Wi-Fi Now", 0x00FFFFFF);
-
-        disp.round_card(wx + 210, wy + 325, 220, 36, 0x00E2E8F0, 0x0094A3B8);
-        draw_text(disp, wx + 244, wy + 336, "Open Wi-Fi Center", 0x000F172A);
+        let cx = wx + (ww - 460) / 2;
+        disp.round_card(cx, wy + 124, 460, 275, 0x00FFFFFF, 0x00CBD5E1);
+        disp.fill(cx + 206, wy + 142, 48, 40, 0x00334155);
+        disp.fill(cx + 228, wy + 148, 6, 6, 0x00FFFFFF);
+        draw_text_large(disp, cx + 138, wy + 194, "No internet", 0x000F172A);
+        draw_text(disp, cx + 44, wy + 236, "Your Wi-Fi radio is disconnected in Micro-OS.", 0x00475569);
+        disp.round_card(cx + 120, wy + 290, 220, 38, 0x001A73E8, 0x001557B0);
+        draw_text(disp, cx + 162, wy + 302, "Connect Wi-Fi Now", 0x00FFFFFF);
+        disp.round_card(cx + 120, wy + 338, 220, 36, 0x00E2E8F0, 0x0094A3B8);
+        draw_text(disp, cx + 154, wy + 349, "Open Wi-Fi Center", 0x000F172A);
     } else {
-        match google.page {
+        match tab.page {
             GooglePage::Home => {
-                // Top right Gmail / Images / Avatar links
-                draw_text(disp, wx + 458, wy + 84, "Gmail  Images", 0x00475569);
-                disp.round_card(wx + 576, wy + 79, 34, 24, 0x001A73E8, 0x001557B0);
-                draw_text(disp, wx + 585, wy + 84, "YV", 0x00FFFFFF);
+                draw_text(disp, wx + ww - 178, wy + 112, "Gmail", 0x001E293B);
+                draw_text(disp, wx + ww - 118, wy + 112, "Images", 0x001E293B);
+                disp.round_card(wx + ww - 54, wy + 107, 36, 24, 0x001A73E8, 0x001557B0);
+                draw_text(disp, wx + ww - 44, wy + 112, "YV", 0x00FFFFFF);
 
-                // Iconic 2x Google Wordmark
-                draw_google_wordmark(disp, wx + 272, wy + 114, true);
+                draw_google_wordmark(disp, wx + (ww - 96) / 2, wy + 144, true);
 
-                // Search Box Pill
-                disp.round_card(wx + 86, wy + 166, 468, 38, 0x00FFFFFF, 0x0094A3B8);
-                draw_text(disp, wx + 100, wy + 178, "Q", 0x004285F4);
-                if google.query_len > 0 {
-                    if let Ok(q) = core::str::from_utf8(&google.query_buf[..google.query_len]) {
-                        draw_text(disp, wx + 122, wy + 178, q, 0x000F172A);
+                let sx = wx + (ww - 468) / 2;
+                let s_bd = if google.focus == ChromeFocus::SearchBox { 0x001A73E8 } else { 0x0094A3B8 };
+                disp.round_card(sx, wy + 194, 468, 38, 0x00FFFFFF, s_bd);
+                draw_text(disp, sx + 14, wy + 206, "Q", 0x004285F4);
+                if tab.query_len > 0 {
+                    if let Ok(q) = core::str::from_utf8(&tab.query_buf[..tab.query_len]) {
+                        draw_text(disp, sx + 36, wy + 206, q, 0x000F172A);
                     }
+                    draw_text(disp, sx + 444, wy + 206, "X", 0x0064748B);
                 } else {
-                    draw_text(disp, wx + 122, wy + 178, "Search Google or type math (e.g. 25*4)...", 0x0094A3B8);
+                    draw_text(disp, sx + 36, wy + 206, "Search Google, or click top URL bar...", 0x0094A3B8);
                 }
-                // Text Cursor Bar
-                let cx = wx + 122 + (google.query_len as u32 * 8);
-                if cx < wx + 514 {
-                    disp.fill(cx, wy + 176, 2, 18, 0x001A73E8);
-                }
-                // Clear [X]
-                if google.query_len > 0 {
-                    draw_text(disp, wx + 528, wy + 178, "X", 0x0064748B);
+                if google.focus == ChromeFocus::SearchBox {
+                    let cx = sx + 36 + (tab.query_len as u32 * 8);
+                    if cx < sx + 432 {
+                        disp.fill(cx, wy + 204, 2, 18, 0x001A73E8);
+                    }
                 }
 
-                // [Google Search] & [I'm Feeling Lucky]
-                disp.round_card(wx + 165, wy + 218, 145, 32, 0x00E2E8F0, 0x00CBD5E1);
-                draw_text(disp, wx + 185, wy + 227, "Google Search", 0x001E293B);
+                let mid = wx + ww / 2;
+                disp.round_card(mid - 156, wy + 244, 146, 32, 0x00E2E8F0, 0x00CBD5E1);
+                draw_text(disp, mid - 135, wy + 253, "Google Search", 0x001E293B);
+                disp.round_card(mid + 8, wy + 244, 160, 32, 0x00E2E8F0, 0x00CBD5E1);
+                draw_text(disp, mid + 20, wy + 253, "I'm Feeling Lucky", 0x001E293B);
 
-                disp.round_card(wx + 325, wy + 218, 160, 32, 0x00E2E8F0, 0x00CBD5E1);
-                draw_text(disp, wx + 337, wy + 227, "I'm Feeling Lucky", 0x001E293B);
-
-                // Quick Bookmarks Header
-                draw_text(disp, wx + 44, wy + 270, "Quick Bookmarks (Click any card or type above + [Enter]):", 0x00475569);
-
-                let cards: [[(&str, &str, u32); 3]; 2] = [
+                let gx = wx + (ww - 612) / 2;
+                draw_text(disp, gx, wy + 286, "Quick Shortcuts (Click any tile or type above + [Enter]):", 0x00475569);
+                let dials: [[(&str, &str, u32); 4]; 2] = [
                     [
-                        ("JAIN University", "FET Campus Info", 0x004285F4),
-                        ("Yeddula Vyshnavi", "USN: 25BTRCL294", 0x0034A853),
-                        ("Weather Today", "Bengaluru Live", 0x00F59E0B),
+                        ("JAIN Univ", "FET Campus", 0x004285F4),
+                        ("Gmail Inbox", "4 Unread", 0x00EA4335),
+                        ("YouTube", "OS Videos", 0x00DC2626),
+                        ("GitHub", "Micro-OS", 0x000F172A),
                     ],
                     [
-                        ("Micro-OS Kernel", "Rust UEFI + SJF", 0x007C3AED),
-                        ("GitHub Repo", "YVyshnavi/Micro-OS", 0x000F172A),
-                        ("Hugging Face", "Bootable ISO Hub", 0x00EA4335),
+                        ("Weather", "Bengaluru", 0x00F59E0B),
+                        ("Google Maps", "Campus Map", 0x0034A853),
+                        ("Micro-OS", "Rust Kernel", 0x007C3AED),
+                        ("Vyshnavi", "25BTRCL294", 0x000284C7),
                     ],
                 ];
-                for r in 0..2 {
-                    let by = wy + 292 + r as u32 * 54;
-                    for c in 0..3 {
-                        let bx = wx + 44 + c as u32 * 189;
-                        let (title, sub, accent) = cards[r][c];
-                        disp.round_card(bx, by, 174, 44, 0x00FFFFFF, 0x00CBD5E1);
-                        disp.fill(bx, by, 5, 44, accent);
-                        draw_text(disp, bx + 12, by + 8, title, 0x000F172A);
-                        draw_text(disp, bx + 12, by + 24, sub, 0x0064748B);
+                for r in 0..2u32 {
+                    let by = wy + 306 + r * 60;
+                    for c in 0..4u32 {
+                        let bx = gx + c * 156;
+                        let (t, sub, acc) = dials[r as usize][c as usize];
+                        disp.round_card(bx, by, 144, 48, 0x00FFFFFF, 0x00CBD5E1);
+                        disp.fill(bx, by, 5, 48, acc);
+                        draw_text(disp, bx + 12, by + 8, t, 0x000F172A);
+                        draw_text(disp, bx + 12, by + 26, sub, 0x0064748B);
                     }
                 }
             }
             GooglePage::Results => {
-                // Mini Google Logo + Results Search Bar + [Go]
-                draw_google_wordmark(disp, wx + 22, wy + 92, false);
-                disp.round_card(wx + 82, wy + 84, 420, 30, 0x00FFFFFF, 0x0094A3B8);
-                if google.query_len > 0 {
-                    let qlen = if google.query_len > 45 { 45 } else { google.query_len };
-                    if let Ok(q) = core::str::from_utf8(&google.query_buf[..qlen]) {
-                        draw_text(disp, wx + 92, wy + 92, q, 0x000F172A);
+                draw_google_wordmark(disp, wx + 20, wy + 116, false);
+                let bar_w = ww - 186;
+                let bd = if google.focus == ChromeFocus::SearchBox { 0x001A73E8 } else { 0x0094A3B8 };
+                disp.round_card(wx + 82, wy + 108, bar_w, 30, 0x00FFFFFF, bd);
+                let max_q = ((bar_w - 36) / 8) as usize;
+                let qlen = if tab.query_len > max_q { max_q } else { tab.query_len };
+                if qlen > 0 {
+                    if let Ok(q) = core::str::from_utf8(&tab.query_buf[..qlen]) {
+                        draw_text(disp, wx + 92, wy + 116, q, 0x000F172A);
                     }
-                    let cx = wx + 92 + (qlen as u32 * 8);
-                    if cx < wx + 474 {
-                        disp.fill(cx, wy + 90, 2, 16, 0x001A73E8);
-                    }
-                    draw_text(disp, wx + 484, wy + 92, "X", 0x0064748B);
+                    draw_text(disp, wx + ww - 126, wy + 116, "X", 0x0064748B);
                 } else {
-                    draw_text(disp, wx + 92, wy + 92, "Type new query...", 0x0094A3B8);
+                    draw_text(disp, wx + 92, wy + 116, "Type search query...", 0x0094A3B8);
                 }
+                if google.focus == ChromeFocus::SearchBox {
+                    let cx = wx + 92 + qlen as u32 * 8;
+                    if cx < wx + ww - 134 {
+                        disp.fill(cx, wy + 114, 2, 16, 0x001A73E8);
+                    }
+                }
+                disp.round_card(wx + ww - 98, wy + 108, 78, 30, 0x001A73E8, 0x001557B0);
+                draw_text(disp, wx + ww - 84, wy + 116, "Search", 0x00FFFFFF);
 
-                disp.round_card(wx + 508, wy + 84, 72, 30, 0x001A73E8, 0x001557B0);
-                draw_text(disp, wx + 520, wy + 92, "Search", 0x00FFFFFF);
-
-                // Filter Tabs Row
                 let tab_names = ["All", "Images", "News", "Academic"];
                 let tab_x = [wx + 24, wx + 92, wx + 180, wx + 258];
                 let tab_w = [60, 80, 70, 100];
-                for t in 0..4 {
-                    let active = google.active_tab == t as u8;
-                    let bg = if active { 0x00E0F2FE } else { 0x00F1F5F9 };
-                    let fg = if active { 0x001A73E8 } else { 0x00475569 };
-                    disp.round_card(tab_x[t], wy + 118, tab_w[t], 22, bg, 0x00CBD5E1);
-                    draw_text(disp, tab_x[t] + 10, wy + 122, tab_names[t], fg);
+                for t in 0..4usize {
+                    let active = tab.filter_tab == t as u8;
+                    disp.round_card(tab_x[t], wy + 144, tab_w[t], 22, if active { 0x00E0F2FE } else { 0x00F1F5F9 }, 0x00CBD5E1);
+                    draw_text(disp, tab_x[t] + 10, wy + 148, tab_names[t], if active { 0x001A73E8 } else { 0x00475569 });
                     if active {
-                        disp.fill(tab_x[t], wy + 138, tab_w[t], 2, 0x001A73E8);
+                        disp.fill(tab_x[t], wy + 164, tab_w[t], 2, 0x001A73E8);
                     }
                 }
-                draw_text(disp, wx + 372, wy + 123, "About 1,420,000 results (0.04s)", 0x0064748B);
+                draw_text(disp, wx + 372, wy + 149, "About 1,420,000 results (0.04s)", 0x0064748B);
 
-                let active_q = &google.active_query_buf[..google.active_query_len];
+                let active_q = &tab.active_query_buf[..tab.active_query_len];
                 let cat = classify_google_query(active_q);
                 let entries = get_google_entries(cat);
 
-                if google.active_tab == 1 {
-                    // Images Tab: 6 Visual Preview Cards
+                if tab.filter_tab == 1 {
                     let img_cols = [0x003B82F6, 0x0010B981, 0x00F59E0B, 0x008B5CF6, 0x00EF4444, 0x000D9488];
-                    let img_tags = ["Diagram View", "Architecture", "Live Telemetry", "Campus Snapshot", "Kernel Capture", "Reference Doc"];
-                    for r in 0..2 {
-                        let iy = wy + 154 + r as u32 * 124;
-                        for c in 0..3 {
+                    let img_tags = ["Diagram", "Kernel", "Telemetry", "Campus", "Browser", "Docs"];
+                    let card_w = (ww - 72) / 3;
+                    for r in 0..2usize {
+                        let iy = wy + 178 + r as u32 * 128;
+                        for c in 0..3usize {
                             let idx = r * 3 + c;
-                            let ix = wx + 24 + c as u32 * 198;
-                            disp.round_card(ix, iy, 186, 112, 0x00FFFFFF, 0x00CBD5E1);
-                            disp.fill(ix + 8, iy + 8, 170, 68, img_cols[idx]);
-                            disp.fill(ix + 18, iy + 20, 40, 40, 0x00F8FAFC);
-                            draw_text(disp, ix + 68, iy + 34, img_tags[idx], 0x00FFFFFF);
-                            let tlen = if entries[c].title.len() > 21 { 21 } else { entries[c].title.len() };
+                            let ix = wx + 24 + c as u32 * (card_w + 12);
+                            disp.round_card(ix, iy, card_w, 114, 0x00FFFFFF, 0x00CBD5E1);
+                            disp.fill(ix + 8, iy + 8, card_w - 16, 68, img_cols[idx]);
+                            draw_text(disp, ix + 18, iy + 34, img_tags[idx], 0x00FFFFFF);
+                            let max_t = ((card_w - 16) / 8) as usize;
+                            let tlen = if entries[c].title.len() > max_t { max_t } else { entries[c].title.len() };
                             draw_text(disp, ix + 8, iy + 86, &entries[c].title[..tlen], 0x000F172A);
                         }
                     }
                 } else {
-                    // Top Knowledge / Answer Card (wy + 148 .. wy + 204)
-                    disp.round_card(wx + 24, wy + 148, 592, 56, 0x00EFF6FF, 0x0060A5FA);
+                    disp.round_card(wx + 24, wy + 176, ww - 48, 56, 0x00EFF6FF, 0x0060A5FA);
                     match cat {
                         7 => {
                             let ans = eval_google_math(active_q).unwrap_or(0);
-                            draw_text(disp, wx + 36, wy + 156, "Google Instant Calculator Result:", 0x001D4ED8);
+                            draw_text(disp, wx + 36, wy + 184, "Google Instant Calculator Result:", 0x001D4ED8);
                             let mut num_buf = [0u8; 24];
                             let nlen = format_i64(ans, &mut num_buf);
                             if let Ok(s) = core::str::from_utf8(&num_buf[..nlen]) {
-                                draw_text_large(disp, wx + 36, wy + 172, s, 0x000F172A);
+                                draw_text_large(disp, wx + 36, wy + 198, s, 0x000F172A);
                             }
                         }
                         1 => {
-                            draw_text(disp, wx + 36, wy + 156, "Weather | Bengaluru South (JAIN FET) - LIVE", 0x00B45309);
-                            draw_text(disp, wx + 36, wy + 176, "24 C Partly Cloudy | Humidity: 62% | Wind: 11 km/h NE | AQI 42", 0x000F172A);
+                            draw_text(disp, wx + 36, wy + 184, "Weather | Bengaluru South (JAIN FET) - LIVE", 0x00B45309);
+                            draw_text(disp, wx + 36, wy + 204, "24 C Partly Cloudy | Humidity: 62% | Wind: 11 km/h NE | AQI 42", 0x000F172A);
                         }
                         2 => {
-                            draw_text(disp, wx + 36, wy + 156, "Verified Student Card: Yeddula Vyshnavi (USN: 25BTRCL294)", 0x00047857);
-                            draw_text(disp, wx + 36, wy + 176, "B.Tech CSE Sec E | JAIN FET | Course: 25PCCS201 Operating Systems", 0x000F172A);
+                            draw_text(disp, wx + 36, wy + 184, "Verified Student Card: Yeddula Vyshnavi (USN: 25BTRCL294)", 0x00047857);
+                            draw_text(disp, wx + 36, wy + 204, "B.Tech CSE Sec E | JAIN FET | Course: 25PCCS201 Operating Systems", 0x000F172A);
                         }
                         3 => {
-                            draw_text(disp, wx + 36, wy + 156, "Institution Panel: JAIN (Deemed-to-be University), FET Campus", 0x001D4ED8);
-                            draw_text(disp, wx + 36, wy + 176, "Global Campus Bengaluru | Wi-Fi: Jain_Student | OS Lab Active", 0x000F172A);
+                            draw_text(disp, wx + 36, wy + 184, "Institution Panel: JAIN (Deemed-to-be University), FET Campus", 0x001D4ED8);
+                            draw_text(disp, wx + 36, wy + 204, "Global Campus Bengaluru | Wi-Fi: Jain_Student | OS Lab Active", 0x000F172A);
                         }
                         4 => {
-                            draw_text(disp, wx + 36, wy + 156, "Micro-OS Kernel Info: 64-bit Bare-Metal Rust UEFI Workstation", 0x006D28D9);
-                            draw_text(disp, wx + 36, wy + 176, "Linear 32bpp GOP Graphics + Dirty-Rect Cursor + SJF Scheduler", 0x000F172A);
+                            draw_text(disp, wx + 36, wy + 184, "Micro-OS Kernel Info: 64-bit Bare-Metal Rust UEFI Workstation", 0x006D28D9);
+                            draw_text(disp, wx + 36, wy + 204, "Linear 32bpp GOP Graphics + Dirty-Rect Cursor + SJF Scheduler", 0x000F172A);
                         }
                         _ => {
-                            draw_text(disp, wx + 36, wy + 156, "Google Web Search Results (Click any result below to open):", 0x001D4ED8);
-                            draw_text(disp, wx + 36, wy + 176, "Query:", 0x00475569);
-                            let qlen = if google.active_query_len > 50 { 50 } else { google.active_query_len };
-                            if let Ok(q) = core::str::from_utf8(&google.active_query_buf[..qlen]) {
-                                draw_text(disp, wx + 92, wy + 176, q, 0x000F172A);
+                            draw_text(disp, wx + 36, wy + 184, "Google Web Search Results (Click any result below to open):", 0x001D4ED8);
+                            draw_text(disp, wx + 36, wy + 204, "Query:", 0x00475569);
+                            if let Ok(q) = core::str::from_utf8(&tab.active_query_buf[..tab.active_query_len]) {
+                                draw_text(disp, wx + 92, wy + 204, q, 0x000F172A);
                             }
                         }
                     }
 
-                    // 3 Clickable Search Result Cards
-                    for idx in 0..3 {
-                        let cy = wy + 212 + idx as u32 * 68;
+                    for idx in 0..3usize {
+                        let cy = wy + 242 + idx as u32 * 66;
                         let e = entries[idx];
-                        disp.round_card(wx + 24, cy, 592, 62, 0x00FFFFFF, 0x00CBD5E1);
-                        draw_text(disp, wx + 34, cy + 6, e.url, 0x00047857);
-                        draw_text(disp, wx + 34, cy + 22, e.title, 0x001A0DAB);
-                        let snip = if google.active_tab == 2 { e.snippet2 } else { e.snippet1 };
-                        draw_text(disp, wx + 34, cy + 40, snip, 0x00475569);
+                        disp.round_card(wx + 24, cy, ww - 48, 60, 0x00FFFFFF, 0x00CBD5E1);
+                        draw_text(disp, wx + 34, cy + 5, e.url, 0x00047857);
+                        draw_text(disp, wx + 34, cy + 21, e.title, 0x001A0DAB);
+                        let snip = if tab.filter_tab == 2 { e.snippet2 } else { e.snippet1 };
+                        draw_text(disp, wx + 34, cy + 39, snip, 0x00475569);
                     }
                 }
             }
             GooglePage::Reader(idx) => {
-                let active_q = &google.active_query_buf[..google.active_query_len];
+                let active_q = &tab.active_query_buf[..tab.active_query_len];
                 let cat = classify_google_query(active_q);
                 let entries = get_google_entries(cat);
                 let e = entries[(idx as usize) % 3];
 
-                // Navigation Back Buttons inside Page
-                disp.round_card(wx + 22, wy + 84, 200, 26, 0x001A73E8, 0x001557B0);
-                draw_text(disp, wx + 36, wy + 90, "< Back to Results", 0x00FFFFFF);
+                disp.round_card(wx + 22, wy + 110, 188, 26, 0x001A73E8, 0x001557B0);
+                draw_text(disp, wx + 36, wy + 116, "< Back to Results", 0x00FFFFFF);
+                disp.round_card(wx + 224, wy + 110, 140, 26, 0x00E2E8F0, 0x0094A3B8);
+                draw_text(disp, wx + 246, wy + 116, "Google Home", 0x000F172A);
 
-                disp.round_card(wx + 234, wy + 84, 140, 26, 0x00E2E8F0, 0x0094A3B8);
-                draw_text(disp, wx + 256, wy + 90, "Google Home", 0x000F172A);
-
-                // Opened Webpage Content Box
-                disp.round_card(wx + 22, wy + 120, 596, 294, 0x00FFFFFF, 0x00CBD5E1);
-                disp.fill(wx + 22, wy + 120, 596, 52, 0x000F172A);
-                draw_text(disp, wx + 36, wy + 130, e.title, 0x0038BDF8);
-                draw_text(disp, wx + 36, wy + 148, e.url, 0x0034D399);
-
+                let box_h = if wy + wh - 28 > wy + 146 { wy + wh - 28 - (wy + 146) } else { 270 };
+                disp.round_card(wx + 22, wy + 146, ww - 44, box_h, 0x00FFFFFF, 0x00CBD5E1);
+                disp.fill(wx + 22, wy + 146, ww - 44, 52, 0x000F172A);
+                draw_text(disp, wx + 36, wy + 156, e.title, 0x0038BDF8);
+                draw_text(disp, wx + 36, wy + 174, e.url, 0x0034D399);
                 for line_idx in 0..7 {
-                    let ly = wy + 186 + line_idx as u32 * 30;
-                    draw_text(disp, wx + 36, ly, e.page_lines[line_idx], 0x001E293B);
+                    draw_text(disp, wx + 36, wy + 212 + line_idx as u32 * 30, e.page_lines[line_idx], 0x001E293B);
                 }
             }
+            GooglePage::Gmail => render_chrome_gmail(disp, tab, wx, wy, ww, wh),
+            GooglePage::YouTube => render_chrome_youtube(disp, tab, wx, wy, ww),
+            GooglePage::GitHub => render_chrome_github(disp, tab, wx, wy, ww, wh),
+            GooglePage::Maps => render_chrome_maps(disp, tab, wx, wy, ww, wh),
+            GooglePage::History => render_chrome_history(disp, tab, wx, wy, ww),
         }
+    }
+
+    // Account Popup Overlay (when [YV] clicked)
+    if google.account_popup {
+        disp.round_card(wx + ww - 270, wy + 70, 254, 112, 0x000F172A, 0x0038BDF8);
+        draw_text(disp, wx + ww - 256, wy + 82, "Chrome Account: Yeddula Vyshnavi", 0x00FFFFFF);
+        draw_text(disp, wx + ww - 256, wy + 102, "USN: 25BTRCL294 | Sec E | JAIN", 0x0034D399);
+        draw_text(disp, wx + ww - 256, wy + 122, "Sync: Local UEFI Session Active", 0x0038BDF8);
+        draw_text(disp, wx + ww - 256, wy + 142, "Tabs: Multi-Tab | Mode: Offline", 0x00FACC15);
+        draw_text(disp, wx + ww - 256, wy + 160, "[Tab] toggles URL/Search Focus", 0x0094A3B8);
     }
 
     // Footer Status Strip inside Google Chrome
     disp.fill(wx + 6, wy + wh - 24, ww - 12, 20, 0x000F172A);
-    draw_text(disp, wx + 16, wy + wh - 20, "Google Chrome for Micro-OS | Type to search, click cards, or press [Esc]", 0x0094A3B8);
+    draw_text(disp, wx + 16, wy + wh - 20, "Google Chrome | [Tab] Switch URL/Search | Click [+], Bookmarks, Gmail, YouTube | [Esc] Close", 0x0094A3B8);
 }
 
 fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &CalculatorState, google: &GoogleBrowserState) {
@@ -2396,10 +3071,7 @@ fn render_os(disp: &Display, state: &OsState, term: &TerminalEngine, calc: &Calc
 
     // Windows
     if state.active_app != 0 {
-        let ww = 640;
-        let wh = 450;
-        let wx = if disp.width > ww { (disp.width - ww) / 2 } else { 40 };
-        let wy = if disp.height > wh + 70 { (disp.height - 48 - wh) / 2 } else { 35 };
+        let (wx, wy, ww, wh) = app_window_rect(disp.width, disp.height, state.active_app);
 
         disp.fill(wx + 6, wy + 6, ww, wh, 0x00050810);
         disp.fill(wx, wy, ww, wh, 0x000F172A);
@@ -3208,21 +3880,27 @@ pub extern "efiapi" fn efi_main(
                             }
                         }
                     }
-                    // 2B. When GOOGLE CHROME is ACTIVE, handle search typing (including Space!), Backspace & Enter!
+                    // 2B. When GOOGLE CHROME is ACTIVE, handle Tab (focus), URL/Search typing, Backspace & Enter!
                     else if state.active_app == '7' as u16 && key.unicode_char != 0 {
-                        if key.unicode_char == 13 || key.unicode_char == b'\n' as u16 {
-                            if google.query_len == 0 && google.page == GooglePage::Home {
-                                google.set_and_search(b"Micro-OS");
+                        if key.unicode_char == 9 {
+                            let next = if google.focus == ChromeFocus::UrlBar {
+                                ChromeFocus::SearchBox
                             } else {
-                                google.execute_search();
-                            }
+                                ChromeFocus::UrlBar
+                            };
+                            google.set_focus(next);
+                            screen_needs_render = true;
+                        } else if key.unicode_char == 13 || key.unicode_char == b'\n' as u16 {
+                            google.submit();
                             screen_needs_render = true;
                         } else if key.unicode_char == 8 {
                             google.backspace();
                             screen_needs_render = true;
                         } else if key.unicode_char >= 32 && key.unicode_char <= 126 {
-                            if let GooglePage::Reader(_) = google.page {
-                                google.page = GooglePage::Results;
+                            if google.focus == ChromeFocus::SearchBox {
+                                if let GooglePage::Reader(_) = google.tab().page {
+                                    google.open_site(GooglePage::Results);
+                                }
                             }
                             google.input_char(key.unicode_char as u8);
                             screen_needs_render = true;

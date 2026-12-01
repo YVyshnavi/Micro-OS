@@ -10,7 +10,7 @@ tags:
 
 # VyshOS - Bare-Metal UEFI Microkernel & Graphical OS in Rust
 
-> ### 💿 [**DOWNLOAD BOOTABLE ISO: `Micro-OS.iso` (4.55 MB)**](https://huggingface.co/vyshnavi511/Micro-OS/resolve/main/Micro-OS.iso)
+> ### 💿 [**DOWNLOAD BOOTABLE ISO: `Micro-OS.iso` (4.60 MB)**](https://huggingface.co/vyshnavi511/Micro-OS/resolve/main/Micro-OS.iso)
 > **Direct Download from Hugging Face:** Click above to download the bootable ISO file directly to your laptop! Ready to run in Oracle VirtualBox, VMware, QEMU, or write to a USB drive with Rufus.
 
 A standalone, bare-metal 64-bit UEFI graphical operating system written completely in Rust (`no_std`). VyshOS boots directly from UEFI firmware, initializes a 1080p high-resolution linear framebuffer via UEFI GOP, interacts directly with x86 hardware I/O ports, and provides a multi-tasking graphical desktop environment with interactive applications and smooth touchpad/mousepad integration.
@@ -79,7 +79,7 @@ uefi_kernel/
 ├── Cargo.toml                                       # Rust package manifest
 ├── Cargo.lock                                       # Dependency lockfile
 ├── README.md                                        # Project documentation
-├── Micro-OS.iso                                     # Bootable UEFI Hybrid ISO (4.55 MB)
+├── Micro-OS.iso                                     # Bootable UEFI Hybrid ISO (4.60 MB)
 ├── ISO/                                             # Dedicated bootable ISO directory
 │   └── Micro-OS.iso
 ├── build_iso.py                                     # Automated UEFI ISO builder (El Torito + FAT16)
@@ -170,7 +170,7 @@ Micro-OS and its bootable ISO image are also hosted on Hugging Face:
 ---
 
 ## ⌨️ Desktop Shortcuts
-- **`[G]`**: Open Google Chrome & Search Browser (supports live queries, instant math `25*4`, bookmarks, tabs, & page reader)
+- **`[G]`**: Open Multi-Tab Google Chrome Browser (editable URL bar, `[+]` tabs, Bookmarks bar, Google Search, Instant Math, Gmail, YouTube, GitHub, Google Maps, & History)
 - **`[T]`**: Open Terminal (`vysh-sh`, includes `google <query>` command)
 - **`[C]`**: Open Calculator
 - **`[W]`**: Open Wi-Fi Center
